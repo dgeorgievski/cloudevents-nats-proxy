@@ -1,0 +1,17 @@
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: nats-events-proxy
+spec:
+  host: nats-events-proxy.apps.ci-cd.casa.dev
+  port:
+    targetPort: http
+  tls:
+    insecureEdgeTerminationPolicy: Redirect
+    termination: edge
+  to:
+    kind: Service
+    name: nats-events-proxy
+    weight: 100
+  wildcardPolicy: None
+

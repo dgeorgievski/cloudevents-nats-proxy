@@ -1,0 +1,25 @@
+FROM docker.artifactory.casa-systems.com/alpine:3.16
+
+LABEL maintainer="dimitar.georgievski@casa-systems.com"
+
+# uid=100(app) gid=101(app) groups=101(app),101(app)
+RUN addgroup -S app \
+    && adduser -S -G app app \
+    && apk --no-cache add ca-certificates curl netcat-openbsd tzdata \
+    && cp /usr/share/zoneinfo/America/New_York /etc/localtime \
+    && echo "America/New_York" > /etc/timezone
+
+WORKDIR /home/app
+
+USER app:app
+
+COPY --chown=app:app bin/nats-events-proxy /home/app/nats-events-proxy
+
+# wide privilges to others (world) needed for tilt 
+# to copy binary into the running container
+RUN chown -R app:app /home/app \
+    && chmod -R o+wwx /home/app
+
+EXPOSE 8080
+
+CMD ["./nats-events-proxy"]

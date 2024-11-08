@@ -1,0 +1,182 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/rs/zerolog"
+	"github.com/spf13/pflag"
+	"github.com/spf13/viper"
+)
+
+type Config struct {
+	Server  Server
+	Routing Routing `json:"routing"`
+	Nats    Nats
+	Notify  Notify
+}
+
+type Server struct {
+	Host     string
+	Port     int
+	LogLevel string
+}
+
+type Stream string
+type Consumer string
+
+type Nats struct {
+	Url               string
+	Port              int
+	Stream            Stream
+	Consumer          Consumer
+	ClientDefaultName string
+	DumpEvents        *DumpEvents
+	StreamsConfig     []StreamConfig
+	ConsumersConfig   []ConsumerConfig
+}
+
+// used in testing of events.
+// If enabled events are dumped to stdout
+type DumpEvents struct {
+	PrintReqFields bool // print type and source
+}
+
+type Routing struct {
+	Filters []FilterRule `json:"filters"`
+}
+
+// Routing path for cloudevents
+type FilterRule struct {
+	Name   string `json:"name"`
+	Target string `json:"target"`
+	Cel    string `json:"cel,omitempty"`
+}
+
+type StreamConfig struct {
+	Name              string
+	Description       string
+	Subjects          []string
+	Retention         string
+	Discard           string
+	MaxConsumers      int
+	MaxMsgs           int64
+	MaxBytes          int64
+	MaxAge            time.Duration
+	MaxMsgsPerSubject int64
+	MaxMsgSize        int32
+	Storage           string
+	Rplicas           int
+	NoAck             bool
+	Duplicates        time.Duration
+	Placement         *nats.Placement
+	DenyDelete        bool
+	DenyPurge         bool
+	AllowRollup       bool
+	AllowDirect       bool
+}
+
+type ConsumerConfig struct {
+	Name            string
+	Stream          string
+	Description     string
+	FilterSubject   string
+	DeliverSubject  string
+	DeliverGroup    string
+	DeliverPolicy   string
+	AckPolicy       string
+	AckWait         time.Duration
+	ReplayPolicy    string
+	Heartbeat       time.Duration
+	FlowControl     bool
+	MaxDeliver      int
+	MaxAckPending   int
+	SampleFrequency string
+}
+
+type Notify struct {
+	AppName string
+	ErrURL  string
+}
+
+var (
+	log  zerolog.Logger
+	Conf Config
+)
+
+func init() {
+	output := os.Stdout
+	zerolog.CallerMarshalFunc = func(pc uintptr, file string, line int) string {
+		short := file
+		for i := len(file) - 1; i > 0; i-- {
+			if file[i] == '/' {
+				short = file[i+1:]
+				break
+			}
+		}
+		file = short
+		return file + ":" + strconv.Itoa(line)
+	}
+
+	log = zerolog.New(output).
+		With().
+		Str("pkg", "config").
+		Timestamp().
+		Caller().
+		Logger()
+
+	log.Info().Msg("Parsing config file and input params")
+
+	// input - ENV
+	// TODO - some manual value mapping due to dot delimited fields of maps
+	viper.SetEnvPrefix("casa_5g")
+	viper.AutomaticEnv()
+
+	// input - CLI flags
+	pflag.Int("server.port", 8080, "Service Port. Default: 8080")
+	pflag.String("server.logLevel", "debug", "Set global log level - info | debug. Default: debug")
+
+	pflag.Parse()
+	viper.BindPFlags(pflag.CommandLine)
+
+	// input - Config file
+	viper.SetConfigName("config")
+	viper.SetConfigType("yaml")
+	viper.AddConfigPath("./etc")
+	viper.AddConfigPath("/etc/nats-events-proxy/")
+
+	if err := viper.ReadInConfig(); err != nil {
+		if _, ok := err.(viper.ConfigFileNotFoundError); ok {
+			log.
+				Err(err).
+				Msg("Config file not found")
+		} else {
+			log.
+				Err(err).
+				Str("config", viper.ConfigFileUsed()).
+				Msg("Failed reading config from a file")
+		}
+	}
+
+	err := viper.Unmarshal(&Conf)
+	if err != nil {
+		log.
+			Err(err).
+			Msg("Unmarshalling failed")
+	}
+
+	log.
+		Info().
+		Str("config", viper.ConfigFileUsed()).
+		Str("host", Conf.Server.Host).
+		Int("port", Conf.Server.Port).
+		Str("natsUrl", Conf.Nats.Url).
+		Int("natsPort", Conf.Nats.Port).
+		Int("route_filters", len(Conf.Routing.Filters)).
+		Msg("Config loaded successfully")
+
+	fmt.Println(Conf.Routing)
+}

@@ -1,0 +1,5 @@
+work/
+temp/
+bin/
+nats-events-proxy
+!bin/nats-events-proxy

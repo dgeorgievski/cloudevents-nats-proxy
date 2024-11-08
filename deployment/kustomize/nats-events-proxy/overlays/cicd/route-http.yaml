@@ -1,0 +1,13 @@
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: nats-events-proxy-http
+spec:
+  host: nats-events-proxy-http.apps.ci-cd.casa.dev
+  port:
+    targetPort: http
+  to:
+    kind: Service
+    name: nats-events-proxy
+    weight: 100
+  wildcardPolicy: None
