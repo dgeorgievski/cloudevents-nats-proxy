@@ -37,18 +37,6 @@ func appVersion(c *gin.Context) {
 }
 
 func main() {
-	// custom_logger := gin.LoggerWithConfig(gin.LoggerConfig{
-	// 	Formatter: func(param gin.LogFormatterParams) string {
-	// 		return fmt.Sprintf("[%s] %s %s %d %s\n",
-	// 			param.TimeStamp.Format(time.RFC3339),
-	// 			param.Method,
-	// 			param.Path,
-	// 			param.StatusCode,
-	// 			param.ErrorMessage,
-	// 		)
-	// 	},
-	// 	Output: os.Stdout,
-	// })
 
 	r := gin.New()
 	r.Use(conlogger.SetLogger(
@@ -62,9 +50,6 @@ func main() {
 	address := fmt.Sprintf("%s:%d",
 		config.Conf.Server.Host,
 		config.Conf.Server.Port)
-
-	// TODO: Check NATS Tekton streams and consumers status
-	// go tknats.SetupNATS()
 
 	r.GET("/", index)
 	r.POST("/", index)

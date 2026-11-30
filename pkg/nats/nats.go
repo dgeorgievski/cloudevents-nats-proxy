@@ -39,170 +39,6 @@ func ReceiveEvent(event cloudevents.Event) {
 	go ProcessEvent(event)
 }
 
-// SetupNATS - check the existence and configuration of
-// Tekton Streams and Consumers.
-// Deprecated
-func SetupNATS() {
-	setupStreams()
-	setupConsumers()
-}
-
-// setupStreams - automate the setup, sets Events streams and
-// consumers at boot time
-//
-//	https://github.com/nats-io/nats.go#jetstream-basic-management
-//	https://github.com/nats-io/nats.go/blob/main/test/js_test.go
-func setupStreams() error {
-	log.
-		Info().
-		Msg("Checking streams status in NATS.")
-
-	for _, strCfg := range config.Conf.Nats.StreamsConfig {
-		strInfo, err := js.StreamInfo(strCfg.Name)
-		if err == nats.ErrStreamNotFound {
-			log.
-				Info().
-				Str("stream", strCfg.Name).
-				Msg("Stream missing. Will create it")
-
-			err := createStream(strCfg)
-			if err != nil {
-				log.Err(err).Msg("SetupStreams failed")
-			}
-
-			continue
-		}
-
-		if err != nil {
-			log.Err(err).Msg("SetupStreams failed")
-			continue
-		}
-
-		log.
-			Debug().
-			Str("stream", strInfo.Config.Name).
-			Msg("Stream exists")
-	}
-
-	return nil
-}
-
-// createStream - create the stream
-func createStream(strCfg config.StreamConfig) error {
-
-	strInfo, err := js.AddStream(&nats.StreamConfig{
-		Name:              strCfg.Name,
-		Description:       strCfg.Description,
-		Subjects:          strCfg.Subjects,
-		Retention:         RetentionPolicy(strCfg.Retention),
-		Discard:           DiscardPolicy(strCfg.Discard),
-		MaxConsumers:      strCfg.MaxConsumers,
-		MaxMsgs:           strCfg.MaxMsgs,
-		MaxBytes:          strCfg.MaxBytes,
-		MaxAge:            strCfg.MaxAge,
-		MaxMsgsPerSubject: strCfg.MaxMsgsPerSubject,
-		MaxMsgSize:        strCfg.MaxMsgSize,
-		Storage:           StorageType(strCfg.Storage),
-		Replicas:          strCfg.Rplicas,
-		NoAck:             strCfg.NoAck,
-		Duplicates:        strCfg.Duplicates,
-		Placement:         strCfg.Placement,
-		DenyDelete:        strCfg.DenyDelete,
-		DenyPurge:         strCfg.DenyPurge,
-		AllowRollup:       strCfg.AllowRollup,
-		AllowDirect:       strCfg.AllowDirect,
-	})
-
-	if err != nil {
-		log.
-			Err(err).
-			Msg("createStream failed")
-		return err
-	}
-
-	log.
-		Info().
-		Str("stream", strInfo.Config.Name).
-		Msg("Stream created successfully")
-
-	return nil
-}
-
-// SetupConsumers -
-func setupConsumers() error {
-	log.
-		Info().
-		Msg("Checking consumers status in NATS.")
-
-	for _, conCfg := range config.Conf.Nats.ConsumersConfig {
-		conInfo, err := js.ConsumerInfo(conCfg.Stream, conCfg.Name)
-		if err == nats.ErrConsumerNotFound {
-			log.
-				Info().
-				Str("consumer", conCfg.Name).
-				Str("stream", conCfg.Stream).
-				Msg("Consumer missing. Will create it")
-
-			err := createConsumer(conCfg)
-			if err != nil {
-				log.Err(err).Msg("setupConsumers failed")
-			}
-
-			continue
-		}
-
-		if err != nil {
-			log.Err(err).Msg("setupConsumers failed")
-			continue
-		}
-
-		log.
-			Debug().
-			Str("consumer", conInfo.Name).
-			Str("stream", conInfo.Stream).
-			Msg("Consumer exists")
-
-	}
-
-	return nil
-}
-
-// createConsumer - Creates a consumer if missing
-func createConsumer(cfg config.ConsumerConfig) error {
-
-	strInfo, err := js.AddConsumer(cfg.Stream, &nats.ConsumerConfig{
-		Name:            cfg.Name,
-		Description:     cfg.Description,
-		FilterSubject:   cfg.FilterSubject,
-		DeliverSubject:  cfg.DeliverSubject,
-		DeliverGroup:    cfg.DeliverGroup,
-		DeliverPolicy:   DeliverPolicy(cfg.DeliverPolicy),
-		AckPolicy:       AckPolicy(cfg.AckPolicy),
-		AckWait:         cfg.AckWait,
-		ReplayPolicy:    ReplayPolicy(cfg.ReplayPolicy),
-		Heartbeat:       cfg.Heartbeat,
-		FlowControl:     cfg.FlowControl,
-		MaxDeliver:      cfg.MaxDeliver,
-		MaxAckPending:   cfg.MaxAckPending,
-		SampleFrequency: cfg.SampleFrequency,
-	})
-
-	if err != nil {
-		log.
-			Err(err).
-			Msg("createSConsumer failed")
-		return err
-	}
-
-	log.
-		Info().
-		Str("consumer", strInfo.Name).
-		Str("stream", strInfo.Stream).
-		Msg("Consumer created successfully")
-
-	return nil
-}
-
 // Process and push event into NATS strean
 func ProcessEvent(event cloudevents.Event) error {
 	if config.Conf.Nats.DumpEvents != nil && config.Conf.Nats.DumpEvents.PrintReqFields {
@@ -346,17 +182,11 @@ func DumpEvent(event cloudevents.Event) error {
 
 			if config.Conf.Nats.DumpEvents != nil &&
 				config.Conf.Nats.DumpEvents.PrintReqFields {
-				fmtCloudEvent := `
-				CloudEvent: 
-				  Type: %s 
-				  Source: %s
-				  Subject: %s
-					
-				`
-				fmt.Printf(fmtCloudEvent,
-					eventType,
-					event.Source(),
-					subject)
+				log.Debug().
+					Str("type", eventType).
+					Str("source", event.Source()).
+					Str("subject", subject).
+					Msg("CloudEvent")
 			}
 
 		default:
@@ -375,8 +205,7 @@ func init() {
 	var err error
 
 	// parse CE filters to make evaluation fast
-	for i, e := range config.Conf.Routing.Filters {
-		fmt.Printf(" ceSQL %d - %s", i, e.Name)
+	for _, e := range config.Conf.Routing.Filters {
 		expression, err := cesqlparser.Parse(e.Cel)
 		if err != nil {
 			log.
@@ -427,9 +256,7 @@ func init() {
 		go notify.NotifyFailure("nats", "NATS(init) failed to connect", err.Error())
 		return
 	}
-	// nc, _ := nats.Connect(natsAddress,
-	// 	nats.Name(hostName))
-	enc, _ := nats.NewEncodedConn(nc, nats.JSON_ENCODER)
+	enc, err := nats.NewEncodedConn(nc, nats.JSON_ENCODER)
 	if err != nil {
 		isNatsConnected = false
 		log.
