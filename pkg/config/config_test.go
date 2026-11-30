@@ -3,8 +3,10 @@ package config
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	cesqlparser "github.com/cloudevents/sdk-go/sql/v2/parser"
+	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 )
 
@@ -51,5 +53,41 @@ func TestFilterRuleJSON(t *testing.T) {
 	}
 	if f.Name != "t.tekton" || f.Target != "CE_TYPE" || f.Cel != "type = 't.tekton'" {
 		t.Errorf("unexpected filter: %+v", f)
+	}
+}
+
+// TestServerShutdownTimeoutDefault verifies the default ShutdownTimeout is 10s,
+// matching the pflag default registered in config.init().
+func TestServerShutdownTimeoutDefault(t *testing.T) {
+	v := viper.New()
+	v.SetEnvPrefix("casa_5g")
+	v.AutomaticEnv()
+	v.BindPFlags(pflag.CommandLine)
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if cfg.Server.ShutdownTimeout != 10*time.Second {
+		t.Fatalf("expected default ShutdownTimeout 10s, got %v", cfg.Server.ShutdownTimeout)
+	}
+}
+
+// TestServerShutdownTimeoutFromEnv verifies CASA_5G_SERVER.SHUTDOWNTIMEOUT flows
+// through the casa_5g prefix + AutomaticEnv path into Server.ShutdownTimeout.
+func TestServerShutdownTimeoutFromEnv(t *testing.T) {
+	t.Setenv("CASA_5G_SERVER.SHUTDOWNTIMEOUT", "3s")
+
+	v := viper.New()
+	v.SetEnvPrefix("casa_5g")
+	v.AutomaticEnv()
+	v.BindPFlags(pflag.CommandLine)
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if cfg.Server.ShutdownTimeout != 3*time.Second {
+		t.Fatalf("expected ShutdownTimeout 3s from env, got %v", cfg.Server.ShutdownTimeout)
 	}
 }
