@@ -19,9 +19,10 @@ type Config struct {
 }
 
 type Server struct {
-	Host     string
-	Port     int
-	LogLevel string
+	Host            string
+	Port            int
+	LogLevel        string
+	ShutdownTimeout time.Duration
 }
 
 type Stream string
@@ -137,6 +138,7 @@ func init() {
 	// input - CLI flags
 	pflag.Int("server.port", 8080, "Service Port. Default: 8080")
 	pflag.String("server.logLevel", "debug", "Set global log level - info | debug. Default: debug")
+	pflag.Duration("server.shutdownTimeout", 10*time.Second, "Graceful shutdown timeout for HTTP server stop and NATS drain. Default: 10s")
 
 	pflag.Parse()
 	viper.BindPFlags(pflag.CommandLine)
@@ -172,6 +174,7 @@ func init() {
 		Str("config", viper.ConfigFileUsed()).
 		Str("host", Conf.Server.Host).
 		Int("port", Conf.Server.Port).
+		Dur("shutdownTimeout", Conf.Server.ShutdownTimeout).
 		Str("natsUrl", Conf.Nats.Url).
 		Int("natsPort", Conf.Nats.Port).
 		Int("route_filters", len(Conf.Routing.Filters)).

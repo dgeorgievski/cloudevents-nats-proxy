@@ -1,8 +1,10 @@
 package nats
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
 
 	cesqlparser "github.com/cloudevents/sdk-go/sql/v2/parser"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
@@ -37,6 +39,9 @@ func TestDumpEventEnabledNoStdoutDump(t *testing.T) {
 // before the dead-code removal.
 func TestProcessEventDumpEnabledReturnsNil(t *testing.T) {
 	config.Conf.Nats.DumpEvents = &config.DumpEvents{PrintReqFields: true}
+	// ProcessEvent defers inFlight.Done(); the Add(1) below mirrors what
+	// ReceiveEvent does before spawning it.
+	inFlight.Add(1)
 
 	if err := ProcessEvent(newEvent("healthcat.tekton.x", "src")); err != nil {
 		t.Fatalf("ProcessEvent with DumpEvents enabled should return nil, got: %v", err)
@@ -48,6 +53,9 @@ func TestProcessEventDumpEnabledReturnsNil(t *testing.T) {
 // ProcessEvent returns the "NATS not connected" error instead of panicking.
 func TestProcessEventNoNatsReturnsError(t *testing.T) {
 	config.Conf.Nats.DumpEvents = nil
+	// ProcessEvent defers inFlight.Done(); the Add(1) below mirrors what
+	// ReceiveEvent does before spawning it.
+	inFlight.Add(1)
 
 	err := ProcessEvent(newEvent("healthcat.tekton.x", "src"))
 	if err == nil {
@@ -103,4 +111,50 @@ func evalCount(parsed []ceSqlParsed, e cloudevents.Event) int {
 		}
 	}
 	return n
+}
+
+// TestShutdownNoConnectionReturnsNil verifies Shutdown handles a nil NATS
+// connection (the case in tests where init() cannot connect) by returning nil.
+func TestShutdownNoConnectionReturnsNil(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if err := Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown with no connection should return nil, got: %v", err)
+	}
+}
+
+// TestShutdownDrainsInFlight verifies Shutdown waits for an in-flight
+// ProcessEvent goroutine (spawned via ReceiveEvent) to complete before returning.
+func TestShutdownDrainsInFlight(t *testing.T) {
+	config.Conf.Nats.DumpEvents = nil
+
+	// ReceiveEvent increments inFlight and spawns ProcessEvent, which returns
+	// quickly with the "NATS not connected" guard and calls inFlight.Done().
+	ReceiveEvent(newEvent("healthcat.tekton.x", "src"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if err := Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown should drain the in-flight goroutine and return nil, got: %v", err)
+	}
+}
+
+// TestShutdownTimesOutOnHungInFlight verifies Shutdown respects the ctx deadline
+// when an in-flight goroutine never completes, returning nil rather than blocking.
+func TestShutdownTimesOutOnHungInFlight(t *testing.T) {
+	inFlight.Add(1)
+	defer inFlight.Done() // balance the counter for subsequent tests
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	if err := Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown timeout path should return nil, got: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+		t.Fatalf("Shutdown did not respect the ctx timeout, took %v", elapsed)
+	}
 }

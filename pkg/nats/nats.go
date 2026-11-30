@@ -1,9 +1,11 @@
 package nats
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	cesqlv2 "github.com/cloudevents/sdk-go/sql/v2"
@@ -24,6 +26,7 @@ type ceSqlParsed struct {
 
 var (
 	js              nats.JetStreamContext
+	nc              *nats.Conn
 	isNatsConnected bool           = false
 	log             zerolog.Logger = logger.
 			MyLogger.
@@ -31,16 +34,23 @@ var (
 			Str("pkg", "events").
 			Logger()
 
+	inFlight sync.WaitGroup
+
 	ceSql []ceSqlParsed
 )
 
 // Hand over the event to ProcessEvent and return
 func ReceiveEvent(event cloudevents.Event) {
+	// Increment before spawning so Shutdown can wait for this goroutine to finish.
+	inFlight.Add(1)
 	go ProcessEvent(event)
 }
 
 // Process and push event into NATS strean
 func ProcessEvent(event cloudevents.Event) error {
+	// Covers all return paths (incl. DumpEvents / !isNatsConnected early returns)
+	// so Shutdown's Wait() accounts for this goroutine.
+	defer inFlight.Done()
 	if config.Conf.Nats.DumpEvents != nil && config.Conf.Nats.DumpEvents.PrintReqFields {
 		DumpEvent(event)
 		return nil
@@ -245,7 +255,7 @@ func init() {
 		Timeout:        4 * time.Second,
 	}
 
-	nc, err := opts.Connect()
+	conn, err := opts.Connect()
 	if err != nil {
 		log.
 			Err(err).
@@ -256,6 +266,8 @@ func init() {
 		go notify.NotifyFailure("nats", "NATS(init) failed to connect", err.Error())
 		return
 	}
+	// retain the connection so Shutdown can drain/close it
+	nc = conn
 	enc, err := nats.NewEncodedConn(nc, nats.JSON_ENCODER)
 	if err != nil {
 		isNatsConnected = false
@@ -277,4 +289,29 @@ func init() {
 	}
 
 	isNatsConnected = true
+}
+
+// Shutdown drains outstanding event-processing goroutines and closes the NATS
+// connection. It waits for in-flight ProcessEvent calls (started via ReceiveEvent)
+// to complete, bounded by ctx, then drains the connection so in-flight async
+// publishes flush before exit. It is safe to call when nc is nil (e.g. in tests
+// where init() could not connect).
+func Shutdown(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		inFlight.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+
+	if nc == nil {
+		return nil
+	}
+
+	nc.Drain()
+	return nil
 }
