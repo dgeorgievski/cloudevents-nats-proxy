@@ -1,7 +1,6 @@
 package config
 
 import (
-	"fmt"
 	"os"
 	"strconv"
 	"time"
@@ -178,5 +177,4 @@ func init() {
 		Int("route_filters", len(Conf.Routing.Filters)).
 		Msg("Config loaded successfully")
 
-	fmt.Println(Conf.Routing)
 }
