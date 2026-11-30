@@ -3,9 +3,6 @@ package nats
 import (
 	"encoding/json"
 	"fmt"
-	"os"
-	"time"
-
 	cesqlv2 "github.com/cloudevents/sdk-go/sql/v2"
 	cesqlparser "github.com/cloudevents/sdk-go/sql/v2/parser"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
@@ -14,6 +11,8 @@ import (
 	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/config"
 	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/logger"
 	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/notify"
+	"sync"
+	"sync/atomic"
 )
 
 type ceSqlParsed struct {
@@ -24,7 +23,9 @@ type ceSqlParsed struct {
 
 var (
 	js              nats.JetStreamContext
-	isNatsConnected bool           = false
+	enc             *nats.EncodedConn
+	isNatsConnected atomic.Bool
+	mu              sync.RWMutex
 	log             zerolog.Logger = logger.
 			MyLogger.
 			With().
@@ -34,9 +35,13 @@ var (
 	ceSql []ceSqlParsed
 )
 
-// Hand over the event to ProcessEvent and return
-func ReceiveEvent(event cloudevents.Event) {
-	go ProcessEvent(event)
+// jetStreamEnc returns the current JetStream context and encoded connection
+// under a read lock. It is the single accessor for the package-level JetStream
+// state so Publish and Setup can be called concurrently.
+func jetStreamEnc() (nats.JetStreamContext, *nats.EncodedConn) {
+	mu.RLock()
+	defer mu.RUnlock()
+	return js, enc
 }
 
 // Process and push event into NATS strean
@@ -46,11 +51,16 @@ func ProcessEvent(event cloudevents.Event) error {
 		return nil
 	}
 
-	if !isNatsConnected {
+	if !isNatsConnected.Load() {
 		err := fmt.Errorf("NATS not connected")
 		log.
+			Error().
 			Err(err).
-			Msg("ProcessEvent")
+			Str("id", event.ID()).
+			Str("source", event.Source()).
+			Str("type", event.Type()).
+			Msg("ProcessEvent - NATS not connected, event dropped")
+		go notify.NotifyFailure("nats", "ProcessEvent - NATS not connected", err.Error())
 		return err
 	}
 
@@ -130,7 +140,7 @@ func ProcessEvent(event cloudevents.Event) error {
 					Str("type", eventType).
 					Str("reply", ack.Msg().Reply).
 					Msg("event pub")
-				go notify.NotifyFailure("nats", "Process event ack error", err.Error())
+				go notify.NotifyFailure("nats", "Process event ack error", ko.Error())
 			}
 
 		default:
@@ -201,9 +211,6 @@ func DumpEvent(event cloudevents.Event) error {
 }
 
 func init() {
-
-	var err error
-
 	// parse CE filters to make evaluation fast
 	for _, e := range config.Conf.Routing.Filters {
 		expression, err := cesqlparser.Parse(e.Cel)
@@ -221,60 +228,4 @@ func init() {
 			exp:    expression,
 		})
 	}
-
-	natsAddress := fmt.Sprintf("%s:%d",
-		config.Conf.Nats.Url,
-		config.Conf.Nats.Port)
-
-	log.
-		Info().
-		Str("address", natsAddress).
-		Msg("Connecting to NATS")
-
-	hostName, ok := os.LookupEnv("HOSTNAME")
-	if !ok {
-		hostName = config.Conf.Nats.ClientDefaultName
-	}
-
-	opts := nats.Options{
-		Servers:        []string{natsAddress},
-		Name:           hostName,
-		AllowReconnect: true,
-		MaxReconnect:   10,
-		ReconnectWait:  5 * time.Second,
-		Timeout:        4 * time.Second,
-	}
-
-	nc, err := opts.Connect()
-	if err != nil {
-		log.
-			Err(err).
-			Msg("Failed to connect to NATS")
-
-		isNatsConnected = false
-
-		go notify.NotifyFailure("nats", "NATS(init) failed to connect", err.Error())
-		return
-	}
-	enc, err := nats.NewEncodedConn(nc, nats.JSON_ENCODER)
-	if err != nil {
-		isNatsConnected = false
-		log.
-			Err(err).
-			Msg("Failed to created new JSON encoder")
-		go notify.NotifyFailure("nats", "NATS(init) failed JSON encoder", err.Error())
-		return
-	}
-
-	js, err = enc.Conn.JetStream()
-	if err != nil {
-		isNatsConnected = false
-		log.
-			Err(err).
-			Msg("Failed to connect to stream")
-		go notify.NotifyFailure("nats", "NATS(init) failed JetStream", err.Error())
-		return
-	}
-
-	isNatsConnected = true
 }

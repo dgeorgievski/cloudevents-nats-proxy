@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 
@@ -10,6 +11,7 @@ import (
 	apiv1 "gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/api/v1"
 	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/config"
 	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/logger"
+	tknats "gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/nats"
 	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/version"
 )
 
@@ -59,6 +61,14 @@ func main() {
 	v1Group := r.Group("/api/v1")
 	{
 		v1Group.POST("/event", apiv1.EventsHandler())
+	}
+
+	if err := tknats.Setup(context.Background(), tknats.SetupOptions{
+		FailFast:   config.Conf.Nats.Setup.FailFast,
+		MaxRetries: config.Conf.Nats.Setup.MaxRetries,
+		RetryPause: config.Conf.Nats.Setup.RetryPause,
+	}); err != nil {
+		log.Fatal().Err(err).Msg("Failed to set up NATS")
 	}
 
 	log.

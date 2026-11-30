@@ -36,6 +36,20 @@ type Nats struct {
 	DumpEvents        *DumpEvents
 	StreamsConfig     []StreamConfig
 	ConsumersConfig   []ConsumerConfig
+	Setup             Setup `json:"setup"`
+}
+
+// Setup controls boot-time NATS connection and stream/consumer self-healing.
+// It is read by pkg/nats.Setup when the proxy starts.
+type Setup struct {
+	// FailFast makes Setup return on the first connection failure instead of
+	// retrying with exponential backoff.
+	FailFast bool `json:"failFast"`
+	// MaxRetries is the number of retries before Setup gives up (ignored when
+	// FailFast is set).
+	MaxRetries int `json:"maxRetries"`
+	// RetryPause is the base pause between retries; it doubles each attempt.
+	RetryPause time.Duration `json:"retryPause"`
 }
 
 // used in testing of events.
