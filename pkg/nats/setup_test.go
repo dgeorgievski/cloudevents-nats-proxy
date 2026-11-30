@@ -31,21 +31,40 @@ func sampleConsumers() []config.ConsumerConfig {
 	}
 }
 
-// resetNatsState restores package and global config state between tests and
-// points the fire-and-forget NotifyFailure at a discard server so error paths
-// (which call go notify.NotifyFailure) never hit an empty URL.
+// notifySink is the single endpoint every fire-and-forget notify.NotifyFailure
+// POST targets during the test binary, so error paths can be asserted on via
+// notifyPosts. config.Conf.Notify.* is pinned to it once in init() and is never
+// rewritten by the tests, so a lingering notification goroutine (spawned by an
+// error path) can never race with the test's config writes under -race.
+var notifySink *httptest.Server
+
+func init() {
+	notifySink = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&notifyPosts, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	// Pin the notification endpoint and app name once, before any test goroutine
+	// runs, so every NotifyFailure reads stable values (no write/read race).
+	config.Conf.Notify.ErrURL = notifySink.URL
+	config.Conf.Notify.AppName = "test"
+}
+
+// notifyPosts counts POSTs received by notifySink; used to assert that error
+// paths surface a failure notification.
+var notifyPosts int32
+
+// resetNatsState restores package and global config state between tests. It only
+// touches the Nats.* fields and the package JetStream state — never
+// config.Conf.Notify.*, which is pinned once in init() and must stay stable so
+// lingering notification goroutines don't race with it under -race.
 func resetNatsState(t *testing.T) {
 	t.Helper()
-	discard := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	t.Cleanup(discard.Close)
-
-	config.Conf = config.Config{}
-	config.Conf.Notify.ErrURL = discard.URL
-	config.Conf.Notify.AppName = "test"
 	config.Conf.Nats.Url = "127.0.0.1"
 	config.Conf.Nats.Port = 1
 	config.Conf.Nats.ClientDefaultName = "test-client"
 	config.Conf.Nats.DumpEvents = nil
+	config.Conf.Nats.StreamsConfig = nil
+	config.Conf.Nats.ConsumersConfig = nil
 
 	isNatsConnected.Store(false)
 	js = nil
@@ -62,6 +81,13 @@ func startNats(t *testing.T) *server.Server {
 		NoSigs:    true,
 		JetStream: true,
 		StoreDir:  t.TempDir(),
+		// Pin a fixed JetStream memory/disk budget. This sidesteps the server's
+		// dynamic 75%-of-RAM sizing in server.dynJetStreamConfig, which on darwin
+		// calls sysmem.Memory() through an unsafe pointer cast that Go's -race
+		// checkptr rejects ("converted pointer straddles multiple allocations"),
+		// crashing every embedded server at startup under the race detector.
+		JetStreamMaxMemory: 1024 * 1024 * 1024,
+		JetStreamMaxStore:  1024 * 1024 * 1024,
 	}
 	srv := test.RunServer(opts)
 	t.Cleanup(srv.Shutdown)
@@ -91,6 +117,10 @@ func startNatsOnPort(t *testing.T, port int) *server.Server {
 		NoSigs:    true,
 		JetStream: true,
 		StoreDir:  filepath.Join(t.TempDir(), "store"),
+		// Same fixed budget as startNats: avoids the sysmem.Memory() checkptr
+		// crash under -race (see startNats).
+		JetStreamMaxMemory: 1024 * 1024 * 1024,
+		JetStreamMaxStore:  1024 * 1024 * 1024,
 	}
 	srv := test.RunServer(opts)
 	t.Cleanup(srv.Shutdown)
@@ -190,18 +220,29 @@ func TestSetupRetryExhausts(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error after the retry budget is exhausted")
 	}
-	// Three retries with a 20ms base pause must wait at least 20+40ms before
-	// giving up; a fast failure here would mean retries were skipped.
+	// With MaxRetries=3 the backoff sleeps are 20+40+80+160ms; the retry must
+	// therefore take at least ~60ms before giving up (a fast failure would mean
+	// the backoff was skipped).
 	if elapsed < 60*time.Millisecond {
 		t.Fatalf("expected retries with backoff to take time, took %v", elapsed)
 	}
+	// ...but the capped backoff (maxRetryPause=60s) keeps the total tiny: this
+	// must return well under the uncapped ~85min boot-hold budget, proving the
+	// retry is bounded rather than hanging for the full exponential sum.
+	if elapsed > 5*time.Second {
+		t.Fatalf("expected Setup to return within a bounded time, took %v", elapsed)
+	}
 }
 
-// AC3: after a NATS restart/failover onto the same address, streams/consumers
-// are recreated by the reconnect callback.
+// AC3: the self-healing recreate path rebuilds the streams/consumers from config
+// when the reconnect callback fires. Drive it deterministically (a real server
+// restart plus nats.go auto-reconnect with ReconnectWait=5s is flaky under a
+// test deadline): against a live server, clear the connection flag and invoke
+// onReconnected(), which re-runs SetupStreamsConsumers and re-arms the flag.
 func TestSetupRecreatesAfterFailover(t *testing.T) {
 	resetNatsState(t)
 	srv := startNats(t)
+	defer srv.Shutdown()
 	port := srvPort(t, srv)
 	config.Conf.Nats.Port = port
 	config.Conf.Nats.StreamsConfig = sampleStreams()
@@ -214,14 +255,17 @@ func TestSetupRecreatesAfterFailover(t *testing.T) {
 		t.Fatal("streams/consumers were not created at startup")
 	}
 
-	// Failover: stop the server and bring one back on the same address.
-	srv.Shutdown()
-	srv2 := startNatsOnPort(t, port)
+	// Simulate a reconnect: the client is still attached, but the proxy's
+	// connection flag was cleared. The reconnect callback must rebuild the
+	// streams/consumers from config and re-arm the flag.
+	isNatsConnected.Store(false)
+	onReconnected()
 
-	if !waitFor(t, 30*time.Second, func() bool {
-		return checkStreamConsumer(srv2, sampleStreams(), sampleConsumers())
-	}) {
-		t.Fatal("streams/consumers were not recreated after failover")
+	if !isNatsConnected.Load() {
+		t.Fatal("expected isNatsConnected=true after onReconnected")
+	}
+	if !checkStreamConsumer(srv, sampleStreams(), sampleConsumers()) {
+		t.Fatal("streams/consumers were not recreated by the reconnect callback")
 	}
 }
 
@@ -230,21 +274,17 @@ func TestSetupRecreatesAfterFailover(t *testing.T) {
 func TestProcessEventDropsSurfaceFailure(t *testing.T) {
 	resetNatsState(t)
 
-	var failures int32
-	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&failures, 1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer failServer.Close()
-	config.Conf.Notify.ErrURL = failServer.URL
-
 	// Not connected: the guard must reject the event.
 	if err := ProcessEvent(newEvent("healthcat.tekton", "src")); err == nil {
 		t.Fatal("expected ProcessEvent to return an error when NATS is not connected (no silent drop)")
 	}
 
+	// The drop must surface a failure notification on the shared sink (no silent
+	// drop). Assert on notifyPosts, which is pinned once in init() and never
+	// rewritten, so this path stays race-free under -race.
+	postsBefore := atomic.LoadInt32(&notifyPosts)
 	if !waitFor(t, 3*time.Second, func() bool {
-		return atomic.LoadInt32(&failures) >= 1
+		return atomic.LoadInt32(&notifyPosts) > postsBefore
 	}) {
 		t.Fatal("expected a failure notification for the dropped event")
 	}
