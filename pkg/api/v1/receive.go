@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
@@ -25,6 +26,11 @@ var log zerolog.Logger = logger.
 	With().
 	Str("pkg", "api").
 	Logger()
+
+// maxRequestBodyBytes caps the size of a CloudEvent request body accepted by
+// EventsHandler. It is applied per-request via http.MaxBytesReader before the
+// body is buffered, so an oversized payload cannot exhaust per-request memory.
+const maxRequestBodyBytes = 1 << 20 // 1 MiB
 
 var (
 	receiver *client.EventReceiver
@@ -63,8 +69,25 @@ func EventsHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		rid := newRequestID()
 
+		// Bound the request body before buffering it: a payload larger than
+		// maxRequestBodyBytes is rejected (HTTP 413) before its full contents
+		// are read into memory, preventing a per-request memory-DoS.
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxRequestBodyBytes)
+
 		body, err := c.GetRawData()
 		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				log.Warn().
+					Err(err).
+					Str("request_id", rid).
+					Int64("max_request_body_bytes", maxRequestBodyBytes).
+					Msg("Request body exceeds size limit")
+
+				c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+				return
+			}
+
 			log.Error().
 				Err(err).
 				Str("request_id", rid).

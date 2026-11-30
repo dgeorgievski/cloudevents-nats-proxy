@@ -165,3 +165,62 @@ func TestEventsHandler_LogIncludesEventId(t *testing.T) {
 		t.Errorf("expected event_id in log line, got: %q", logged)
 	}
 }
+
+// A request body larger than maxRequestBodyBytes must be rejected with HTTP
+// 413 before its full contents are buffered, and the overflow must be logged
+// at Warn with a request id and the applied limit. The server must stay up.
+func TestEventsHandler_RequestBodyTooLarge(t *testing.T) {
+	r, logBuf := newTestEngine()
+
+	// Body slightly over the 1 MiB cap.
+	body := bytes.Repeat([]byte("x"), maxRequestBodyBytes+1024)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/event", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/cloudevents+json")
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("over-limit body: got status %d, want 413", w.Code)
+	}
+
+	// The server must remain healthy after rejecting the oversized request.
+	wHealth := httptest.NewRecorder()
+	r.ServeHTTP(wHealth, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if wHealth.Code != http.StatusOK {
+		t.Fatalf("health after over-limit: got status %d, want 200", wHealth.Code)
+	}
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, `"level":"warn"`) {
+		t.Errorf("expected WARN-level log line, got: %q", logged)
+	}
+	if !strings.Contains(logged, "request_id") {
+		t.Errorf("expected request_id in log line, got: %q", logged)
+	}
+	if !strings.Contains(logged, "max_request_body_bytes") {
+		t.Errorf("expected max_request_body_bytes in log line, got: %q", logged)
+	}
+	if !strings.Contains(logged, "Request body exceeds size limit") {
+		t.Errorf("expected size-limit reason in log line, got: %q", logged)
+	}
+}
+
+// A valid CloudEvent at/under the size limit passes the body-cap check, is
+// validated, and is delegated to NATS processing. With NATS down this yields
+// 500; it must not be misclassified as a 4xx client error nor rejected as
+// oversized.
+func TestEventsHandler_UnderLimitProcesses(t *testing.T) {
+	r, _ := newTestEngine()
+
+	body := `{"specversion":"1.0","id":"abc-123","source":"/test","type":"com.example.test","data":{"foo":"bar"}}`
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/event", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/cloudevents+json")
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("under-limit valid event: got status %d, want 500 (NATS down)", w.Code)
+	}
+}
