@@ -25,6 +25,11 @@ const (
 	clientMaxReconnect   = 10
 	clientReconnectWait  = 5 * time.Second
 	clientConnectTimeout = 4 * time.Second
+
+	// maxRetryPause caps the exponential backoff pause so a NATS outage cannot
+	// hold boot for the full uncapped backoff sum (~85 min with the default
+	// retry budget).
+	maxRetryPause = 60 * time.Second
 )
 
 // SetupOptions tunes boot-time NATS setup.
@@ -37,6 +42,10 @@ type SetupOptions struct {
 	MaxRetries int
 	// RetryPause is the base pause between retries; it doubles each attempt.
 	RetryPause time.Duration
+	// PublishAsyncMaxPending bounds the JetStream async publish pending buffer
+	// (number of outstanding async publishes). When 0, the nats.go default is
+	// used.
+	PublishAsyncMaxPending int
 }
 
 // Setup connects to NATS, wires self-healing reconnect callbacks and creates
@@ -76,7 +85,7 @@ func Setup(ctx context.Context, opts SetupOptions) error {
 		return err
 	}
 
-	return wireConnection(nc)
+	return wireConnection(nc, opts.PublishAsyncMaxPending)
 }
 
 // connectWithRetry connects to NATS, retrying with exponential backoff unless
@@ -99,6 +108,9 @@ func connectWithRetry(ctx context.Context, opts nats.Options, setup SetupOptions
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
+			if pause > maxRetryPause {
+				pause = maxRetryPause
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -125,13 +137,18 @@ func connectWithRetry(ctx context.Context, opts nats.Options, setup SetupOptions
 
 // wireConnection builds the encoded + JetStream connection, wires the
 // self-healing reconnect callbacks and stores the package-level state.
-func wireConnection(nc *nats.Conn) error {
+func wireConnection(nc *nats.Conn, publishAsyncMaxPending int) error {
 	encConn, err := nats.NewEncodedConn(nc, nats.JSON_ENCODER)
 	if err != nil {
 		return fmt.Errorf("failed to create JSON encoder: %w", err)
 	}
 
-	jsCtx, err := encConn.Conn.JetStream()
+	var jsOpts []nats.JSOpt
+	if publishAsyncMaxPending > 0 {
+		jsOpts = append(jsOpts, nats.PublishAsyncMaxPending(publishAsyncMaxPending))
+	}
+
+	jsCtx, err := encConn.Conn.JetStream(jsOpts...)
 	if err != nil {
 		return fmt.Errorf("failed to get jetstream context: %w", err)
 	}
@@ -189,8 +206,8 @@ func onClosed(nc *nats.Conn) {
 // to repeat at boot and on every reconnect. Duplicate configs (by name) are
 // skipped.
 func SetupStreamsConsumers() error {
-	jsCtx, _ := jetStreamEnc()
-	if jsCtx == nil {
+	jsCtx, ok := jetStreamEnc()
+	if !ok {
 		return fmt.Errorf("jetstream context not available")
 	}
 

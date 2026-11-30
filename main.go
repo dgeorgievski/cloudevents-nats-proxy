@@ -64,9 +64,10 @@ func main() {
 	}
 
 	if err := tknats.Setup(context.Background(), tknats.SetupOptions{
-		FailFast:   config.Conf.Nats.Setup.FailFast,
-		MaxRetries: config.Conf.Nats.Setup.MaxRetries,
-		RetryPause: config.Conf.Nats.Setup.RetryPause,
+		FailFast:               config.Conf.Nats.Setup.FailFast,
+		MaxRetries:             config.Conf.Nats.Setup.MaxRetries,
+		RetryPause:             config.Conf.Nats.Setup.RetryPause,
+		PublishAsyncMaxPending: config.Conf.Nats.Setup.PublishAsyncMaxPending,
 	}); err != nil {
 		log.Fatal().Err(err).Msg("Failed to set up NATS")
 	}

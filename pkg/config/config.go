@@ -50,6 +50,11 @@ type Setup struct {
 	MaxRetries int `json:"maxRetries"`
 	// RetryPause is the base pause between retries; it doubles each attempt.
 	RetryPause time.Duration `json:"retryPause"`
+	// PublishAsyncMaxPending bounds the JetStream async publish pending buffer
+	// (number of outstanding async publishes). When full, PublishAsync returns
+	// an error surfaced loudly instead of the buffer growing unbounded. Zero
+	// uses the default.
+	PublishAsyncMaxPending int `json:"publishAsyncMaxPending"`
 }
 
 // used in testing of events.

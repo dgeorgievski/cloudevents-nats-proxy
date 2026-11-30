@@ -35,13 +35,13 @@ var (
 	ceSql []ceSqlParsed
 )
 
-// jetStreamEnc returns the current JetStream context and encoded connection
-// under a read lock. It is the single accessor for the package-level JetStream
-// state so Publish and Setup can be called concurrently.
-func jetStreamEnc() (nats.JetStreamContext, *nats.EncodedConn) {
+// jetStreamEnc returns the current JetStream context and whether it is
+// available, under a read lock. It is the single accessor for the package-level
+// JetStream state so Publish and Setup can be called concurrently.
+func jetStreamEnc() (nats.JetStreamContext, bool) {
 	mu.RLock()
 	defer mu.RUnlock()
-	return js, enc
+	return js, js != nil
 }
 
 // Process and push event into NATS strean
@@ -61,6 +61,23 @@ func ProcessEvent(event cloudevents.Event) error {
 			Str("type", event.Type()).
 			Msg("ProcessEvent - NATS not connected, event dropped")
 		go notify.NotifyFailure("nats", "ProcessEvent - NATS not connected", err.Error())
+		return err
+	}
+
+	// Obtain the JetStream context through the lock-guarded accessor so Publish
+	// runs concurrently with Setup without reading the package-level global
+	// without synchronization.
+	jsCtx, ok := jetStreamEnc()
+	if !ok {
+		err := fmt.Errorf("NATS JetStream not available")
+		log.
+			Error().
+			Err(err).
+			Str("id", event.ID()).
+			Str("source", event.Source()).
+			Str("type", event.Type()).
+			Msg("ProcessEvent - JetStream not available, event dropped")
+		go notify.NotifyFailure("nats", "ProcessEvent - JetStream not available", err.Error())
 		return err
 	}
 
@@ -110,7 +127,7 @@ func ProcessEvent(event cloudevents.Event) error {
 			}
 
 			// ack, err := js.Publish(subject, encEvent)
-			ack, err := js.PublishAsync(subject, encEvent)
+			ack, err := jsCtx.PublishAsync(subject, encEvent)
 			if err != nil {
 				log.
 					Err(err).
