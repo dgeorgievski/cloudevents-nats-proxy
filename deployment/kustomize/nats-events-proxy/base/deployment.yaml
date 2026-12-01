@@ -24,7 +24,7 @@ spec:
     spec:
       containers:
       - name: nats-events-proxy
-        image: registry.gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy:latest
+        image: registry.github.com/dgeorgievski/nats-events-proxy:latest
         imagePullPolicy: IfNotPresent
         livenessProbe:
           failureThreshold: 3
