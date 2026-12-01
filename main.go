@@ -4,6 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	conlogger "github.com/gin-contrib/logger"
 	"github.com/gin-gonic/gin"
@@ -11,7 +15,7 @@ import (
 	apiv1 "gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/api/v1"
 	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/config"
 	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/logger"
-	tknats "gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/nats"
+	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/nats"
 	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/version"
 )
 
@@ -36,6 +40,25 @@ func appVersion(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, version)
+}
+
+// gracefulShutdown blocks until a termination signal is received, then stops the
+// HTTP server (so it stops accepting new requests) and drains the event workers.
+// It always returns nil: shutdown timeouts are logged, not fatal, so the process
+// can exit 0 within the configured timeout.
+func gracefulShutdown(sigCh <-chan os.Signal, srv *http.Server, timeout time.Duration, drain func(context.Context) error) error {
+	<-sigCh
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Error().Err(err).Msg("http server shutdown did not complete in time")
+	}
+	if err := drain(ctx); err != nil {
+		log.Error().Err(err).Msg("worker drain failed")
+	}
+	return nil
 }
 
 func main() {
@@ -63,7 +86,7 @@ func main() {
 		v1Group.POST("/event", apiv1.EventsHandler())
 	}
 
-	if err := tknats.Setup(context.Background(), tknats.SetupOptions{
+	if err := nats.Setup(context.Background(), nats.SetupOptions{
 		FailFast:               config.Conf.Nats.Setup.FailFast,
 		MaxRetries:             config.Conf.Nats.Setup.MaxRetries,
 		RetryPause:             config.Conf.Nats.Setup.RetryPause,
@@ -76,11 +99,20 @@ func main() {
 		Info().
 		Str("host", config.Conf.Server.Host).
 		Int("port", config.Conf.Server.Port).
+		Dur("shutdownTimeout", config.Conf.Server.ShutdownTimeout).
 		Str("version", version.VERSION).
 		Str("revision", version.REVISION).
 		Msg("Starting server")
 
-	log.
-		Fatal().
-		Err(http.ListenAndServe(address, r))
+	srv := &http.Server{
+		Addr:              address,
+		Handler:           r,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+
+	gracefulShutdown(sigCh, srv, config.Conf.Server.ShutdownTimeout, nats.Shutdown)
+	os.Exit(0)
 }

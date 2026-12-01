@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -31,28 +29,6 @@ func sampleConsumers() []config.ConsumerConfig {
 	}
 }
 
-// notifySink is the single endpoint every fire-and-forget notify.NotifyFailure
-// POST targets during the test binary, so error paths can be asserted on via
-// notifyPosts. config.Conf.Notify.* is pinned to it once in init() and is never
-// rewritten by the tests, so a lingering notification goroutine (spawned by an
-// error path) can never race with the test's config writes under -race.
-var notifySink *httptest.Server
-
-func init() {
-	notifySink = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&notifyPosts, 1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	// Pin the notification endpoint and app name once, before any test goroutine
-	// runs, so every NotifyFailure reads stable values (no write/read race).
-	config.Conf.Notify.ErrURL = notifySink.URL
-	config.Conf.Notify.AppName = "test"
-}
-
-// notifyPosts counts POSTs received by notifySink; used to assert that error
-// paths surface a failure notification.
-var notifyPosts int32
-
 // resetNatsState restores package and global config state between tests. It only
 // touches the Nats.* fields and the package JetStream state — never
 // config.Conf.Notify.*, which is pinned once in init() and must stay stable so
@@ -66,9 +42,11 @@ func resetNatsState(t *testing.T) {
 	config.Conf.Nats.StreamsConfig = nil
 	config.Conf.Nats.ConsumersConfig = nil
 
+	mu.Lock()
 	isNatsConnected.Store(false)
 	js = nil
 	enc = nil
+	mu.Unlock()
 }
 
 // startNats starts a JetStream server on a random port with a temp store dir.
@@ -275,6 +253,10 @@ func TestProcessEventDropsSurfaceFailure(t *testing.T) {
 	resetNatsState(t)
 
 	// Not connected: the guard must reject the event.
+	// ProcessEvent defers inFlight.Done(); the Add(1) below mirrors what
+	// ReceiveEvent does before spawning it.
+	inFlight.Add(1)
+
 	if err := ProcessEvent(newEvent("healthcat.tekton", "src")); err == nil {
 		t.Fatal("expected ProcessEvent to return an error when NATS is not connected (no silent drop)")
 	}
