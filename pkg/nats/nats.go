@@ -4,18 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"sync"
-	"time"
-
 	cesqlv2 "github.com/cloudevents/sdk-go/sql/v2"
 	cesqlparser "github.com/cloudevents/sdk-go/sql/v2/parser"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/nats-io/nats.go"
 	"github.com/rs/zerolog"
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/config"
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/logger"
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/notify"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/logger"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/notify"
+	"os"
+	"sync"
+	"time"
+
+	"sync/atomic"
 )
 
 type ceSqlParsed struct {
@@ -27,7 +28,9 @@ type ceSqlParsed struct {
 var (
 	js              nats.JetStreamContext
 	nc              *nats.Conn
-	isNatsConnected bool           = false
+	enc             *nats.EncodedConn
+	isNatsConnected atomic.Bool
+	mu              sync.RWMutex
 	log             zerolog.Logger = logger.
 			MyLogger.
 			With().
@@ -38,6 +41,15 @@ var (
 
 	ceSql []ceSqlParsed
 )
+
+// jetStreamEnc returns the current JetStream context and whether it is
+// available, under a read lock. It is the single accessor for the package-level
+// JetStream state so Publish and Setup can be called concurrently.
+func jetStreamEnc() (nats.JetStreamContext, bool) {
+	mu.RLock()
+	defer mu.RUnlock()
+	return js, js != nil
+}
 
 // Hand over the event to ProcessEvent and return
 func ReceiveEvent(event cloudevents.Event) {
@@ -56,11 +68,33 @@ func ProcessEvent(event cloudevents.Event) error {
 		return nil
 	}
 
-	if !isNatsConnected {
+	if !isNatsConnected.Load() {
 		err := fmt.Errorf("NATS not connected")
 		log.
+			Error().
 			Err(err).
-			Msg("ProcessEvent")
+			Str("id", event.ID()).
+			Str("source", event.Source()).
+			Str("type", event.Type()).
+			Msg("ProcessEvent - NATS not connected, event dropped")
+		go notify.NotifyFailure("nats", "ProcessEvent - NATS not connected", err.Error())
+		return err
+	}
+
+	// Obtain the JetStream context through the lock-guarded accessor so Publish
+	// runs concurrently with Setup without reading the package-level global
+	// without synchronization.
+	jsCtx, ok := jetStreamEnc()
+	if !ok {
+		err := fmt.Errorf("NATS JetStream not available")
+		log.
+			Error().
+			Err(err).
+			Str("id", event.ID()).
+			Str("source", event.Source()).
+			Str("type", event.Type()).
+			Msg("ProcessEvent - JetStream not available, event dropped")
+		go notify.NotifyFailure("nats", "ProcessEvent - JetStream not available", err.Error())
 		return err
 	}
 
@@ -110,7 +144,7 @@ func ProcessEvent(event cloudevents.Event) error {
 			}
 
 			// ack, err := js.Publish(subject, encEvent)
-			ack, err := js.PublishAsync(subject, encEvent)
+			ack, err := jsCtx.PublishAsync(subject, encEvent)
 			if err != nil {
 				log.
 					Err(err).
@@ -140,7 +174,7 @@ func ProcessEvent(event cloudevents.Event) error {
 					Str("type", eventType).
 					Str("reply", ack.Msg().Reply).
 					Msg("event pub")
-				go notify.NotifyFailure("nats", "Process event ack error", err.Error())
+				go notify.NotifyFailure("nats", "Process event ack error", ko.Error())
 			}
 
 		default:
@@ -211,9 +245,6 @@ func DumpEvent(event cloudevents.Event) error {
 }
 
 func init() {
-
-	var err error
-
 	// parse CE filters to make evaluation fast
 	for _, e := range config.Conf.Routing.Filters {
 		expression, err := cesqlparser.Parse(e.Cel)
@@ -261,7 +292,7 @@ func init() {
 			Err(err).
 			Msg("Failed to connect to NATS")
 
-		isNatsConnected = false
+		isNatsConnected.Store(false)
 
 		go notify.NotifyFailure("nats", "NATS(init) failed to connect", err.Error())
 		return
@@ -270,7 +301,7 @@ func init() {
 	nc = conn
 	enc, err := nats.NewEncodedConn(nc, nats.JSON_ENCODER)
 	if err != nil {
-		isNatsConnected = false
+		isNatsConnected.Store(false)
 		log.
 			Err(err).
 			Msg("Failed to created new JSON encoder")
@@ -280,7 +311,7 @@ func init() {
 
 	js, err = enc.Conn.JetStream()
 	if err != nil {
-		isNatsConnected = false
+		isNatsConnected.Store(false)
 		log.
 			Err(err).
 			Msg("Failed to connect to stream")
@@ -288,7 +319,7 @@ func init() {
 		return
 	}
 
-	isNatsConnected = true
+	isNatsConnected.Store(true)
 }
 
 // Shutdown drains outstanding event-processing goroutines and closes the NATS

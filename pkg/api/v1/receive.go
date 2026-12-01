@@ -17,8 +17,8 @@ import (
 	thttp "github.com/cloudevents/sdk-go/v2/protocol/http"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog"
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/logger"
-	tknats "gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/nats"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/logger"
+	tknats "github.com/dgeorgievski/nats-events-proxy/pkg/nats"
 )
 
 var log zerolog.Logger = logger.
