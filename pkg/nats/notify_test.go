@@ -18,8 +18,8 @@ var notifySink = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,
 
 // Pin config.Conf.Notify.* as a package-level initializer rather than in an init()
 // function: package-level initializers run before ALL init() functions (including
-// nats.go's init(), which spawns a fire-and-forget notify.NotifyFailure goroutine at
-// nats.go:297 that reads these values). Setting them here makes the write
+// nats.go's init(), which calls notify.NotifyFailure at
+// nats.go:297; the pool lazily starts there and reads these values). Setting them here makes the write
 // happen-before that read, keeping the suite race-free under `go test -race`.
 var _ = func() struct{} {
 	config.Conf.Notify.ErrURL = notifySink.URL

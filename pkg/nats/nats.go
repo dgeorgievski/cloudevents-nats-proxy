@@ -7,11 +7,11 @@ import (
 	cesqlv2 "github.com/cloudevents/sdk-go/sql/v2"
 	cesqlparser "github.com/cloudevents/sdk-go/sql/v2/parser"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
-	"github.com/nats-io/nats.go"
-	"github.com/rs/zerolog"
 	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
 	"github.com/dgeorgievski/nats-events-proxy/pkg/logger"
 	"github.com/dgeorgievski/nats-events-proxy/pkg/notify"
+	"github.com/nats-io/nats.go"
+	"github.com/rs/zerolog"
 	"os"
 	"sync"
 	"time"
@@ -77,7 +77,7 @@ func ProcessEvent(event cloudevents.Event) error {
 			Str("source", event.Source()).
 			Str("type", event.Type()).
 			Msg("ProcessEvent - NATS not connected, event dropped")
-		go notify.NotifyFailure("nats", "ProcessEvent - NATS not connected", err.Error())
+		notify.NotifyFailure("nats", "ProcessEvent - NATS not connected", err.Error())
 		return err
 	}
 
@@ -94,7 +94,7 @@ func ProcessEvent(event cloudevents.Event) error {
 			Str("source", event.Source()).
 			Str("type", event.Type()).
 			Msg("ProcessEvent - JetStream not available, event dropped")
-		go notify.NotifyFailure("nats", "ProcessEvent - JetStream not available", err.Error())
+		notify.NotifyFailure("nats", "ProcessEvent - JetStream not available", err.Error())
 		return err
 	}
 
@@ -115,7 +115,7 @@ func ProcessEvent(event cloudevents.Event) error {
 				Str("target", ce.target).
 				Msg("eval cel")
 
-			go notify.NotifyFailure("nats", "Process event exp eval error", err.Error())
+			notify.NotifyFailure("nats", "Process event exp eval error", err.Error())
 			continue
 		}
 
@@ -139,7 +139,7 @@ func ProcessEvent(event cloudevents.Event) error {
 					Err(err).
 					Str("eventType", eventType).
 					Msg("ProcessEvent")
-				go notify.NotifyFailure("nats", "Process event json marshal error", err.Error())
+				notify.NotifyFailure("nats", "Process event json marshal error", err.Error())
 				return err
 			}
 
@@ -150,7 +150,7 @@ func ProcessEvent(event cloudevents.Event) error {
 					Err(err).
 					Str("eventType", eventType).
 					Msg("ProcessEvent async publish")
-				go notify.NotifyFailure("nats", "Process event publish error", err.Error())
+				notify.NotifyFailure("nats", "Process event publish error", err.Error())
 				return err
 			}
 
@@ -174,7 +174,7 @@ func ProcessEvent(event cloudevents.Event) error {
 					Str("type", eventType).
 					Str("reply", ack.Msg().Reply).
 					Msg("event pub")
-				go notify.NotifyFailure("nats", "Process event ack error", ko.Error())
+				notify.NotifyFailure("nats", "Process event ack error", ko.Error())
 			}
 
 		default:
@@ -253,7 +253,7 @@ func init() {
 				Err(err).
 				Str("cel", e.Cel).
 				Msg("nats init")
-			go notify.NotifyFailure("nats", "NATS(init) routing filters parse error", err.Error())
+			notify.NotifyFailure("nats", "NATS(init) routing filters parse error", err.Error())
 			continue
 		}
 		ceSql = append(ceSql, ceSqlParsed{
@@ -294,7 +294,7 @@ func init() {
 
 		isNatsConnected.Store(false)
 
-		go notify.NotifyFailure("nats", "NATS(init) failed to connect", err.Error())
+		notify.NotifyFailure("nats", "NATS(init) failed to connect", err.Error())
 		return
 	}
 	// retain the connection so Shutdown can drain/close it
@@ -305,7 +305,7 @@ func init() {
 		log.
 			Err(err).
 			Msg("Failed to created new JSON encoder")
-		go notify.NotifyFailure("nats", "NATS(init) failed JSON encoder", err.Error())
+		notify.NotifyFailure("nats", "NATS(init) failed JSON encoder", err.Error())
 		return
 	}
 
@@ -315,19 +315,20 @@ func init() {
 		log.
 			Err(err).
 			Msg("Failed to connect to stream")
-		go notify.NotifyFailure("nats", "NATS(init) failed JetStream", err.Error())
+		notify.NotifyFailure("nats", "NATS(init) failed JetStream", err.Error())
 		return
 	}
 
 	isNatsConnected.Store(true)
 }
 
-// Shutdown drains outstanding event-processing goroutines and closes the NATS
-// connection. It waits for in-flight ProcessEvent calls (started via ReceiveEvent)
-// to complete, bounded by ctx, then drains the connection so in-flight async
-// publishes flush before exit. It is safe to call when nc is nil (e.g. in tests
-// where init() could not connect).
+// Shutdown drains the notify failure pool first (bounded by ctx), then waits
+// for in-flight ProcessEvent calls (started via ReceiveEvent) to complete,
+// bounded by ctx, then drains the connection so in-flight async publishes flush
+// before exit. It is safe to call when nc is nil (e.g. in tests where init()
+// could not connect).
 func Shutdown(ctx context.Context) error {
+	notify.Drain(ctx)
 	done := make(chan struct{})
 	go func() {
 		inFlight.Wait()

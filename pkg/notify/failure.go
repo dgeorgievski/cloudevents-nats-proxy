@@ -1,51 +1,16 @@
 package notify
 
-import (
-	restyv2 "github.com/go-resty/resty/v2"
-	"github.com/rs/zerolog"
-	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
-	"github.com/dgeorgievski/nats-events-proxy/pkg/logger"
-)
-
-var (
-	client *restyv2.Client = restyv2.New()
-	log    zerolog.Logger  = logger.
-		MyLogger.
-		With().
-		Str("pkg", "notify").
-		Logger()
-)
-
-// Post critical error to healthcat-events API err ingestion endpoint
+// NotifyFailure reports a proxy error to the healthcat-events err ingestion
+// endpoint. The signature is unchanged; the HTTP POST has moved off this path.
+// NotifyFailure builds a task and hands it to the bounded worker pool, which
+// owns all goroutines and bounds the POST with a client timeout + retries. It
+// returns immediately and never blocks the event-processing path.
 func NotifyFailure(eventType string,
 	title string,
 	msg string) {
-
-	req := client.R().
-		SetFormData(map[string]string{
-			"eventType": eventType,
-			"app":       config.Conf.Notify.AppName,
-			"title":     title,
-			"msg":       msg,
-		})
-
-	resp, err := req.Post(config.Conf.Notify.ErrURL)
-	if err != nil {
-		log.
-			Err(err).
-			Str("type", eventType).
-			Str("title", title).
-			Str("msg", msg).
-			Str("status", resp.Status()).
-			Msg("NotifyFailure")
-		return
-	}
-
-	log.
-		Debug().
-		Str("type", eventType).
-		Str("title", title).
-		Str("msg", msg).
-		Str("status", resp.Status()).
-		Msg("NotifyFailure")
+	p.enqueue(task{
+		eventType: eventType,
+		title:     title,
+		msg:       msg,
+	})
 }
