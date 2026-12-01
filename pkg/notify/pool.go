@@ -27,6 +27,7 @@ const (
 	defaultQueueSize           = 256
 	defaultPoolSize            = 8
 	dropWarnInterval           = time.Minute
+	dropThrottleInterval       = 25 * time.Millisecond
 )
 
 // task is one fire-and-forget failure notification. It is the unit of work the
@@ -59,6 +60,11 @@ type pool struct {
 
 	closing atomic.Bool  // set on Drain/Close to reject new enqueues
 	dropped atomic.Int64 // dropped-on-full counter
+	// dropThrottle periodically unblocks enqueue's full-queue select so a hung
+	// endpoint that wedges the workers can't stall the event path; each tick with
+	// a full queue lets enqueue drop instead of waiting. Created in init, stopped
+	// in Close.
+	dropThrottle *time.Ticker
 
 	// done is closed once (via closeOnce) to signal workers to drain and exit.
 	// workerWg tracks the worker goroutines so Close can wait for them to stop.
@@ -99,6 +105,7 @@ func Start() {
 // by once so it runs at most once, whether triggered by Start() or the first
 // lazy enqueue.
 func (p *pool) init() {
+	p.dropThrottle = time.NewTicker(dropThrottleInterval)
 	p.client = restyv2.New()
 	p.applySettings()
 	p.startWorkers()
@@ -114,10 +121,11 @@ func (p *pool) startWorkers() {
 	}
 }
 
-// enqueue is non-blocking: it hands a task to the pool and returns immediately,
-// even when the queue is full. On a full queue (or once draining) it drops the
-// task and rate-limits a warning so the event path never blocks on the pool or
-// the network.
+// enqueue is non-blocking: it hands a task to the pool and returns promptly,
+// even when the queue is full. When the buffer has room it enqueues immediately;
+// when full it waits briefly for a slot (so a fast-draining pool can absorb more
+// than the buffer depth) but never longer than the throttle tick — beyond that it
+// drops the task and rate-limits a warning, so the event path never blocks.
 func (p *pool) enqueue(t task) {
 	p.once.Do(p.init)
 
@@ -127,9 +135,23 @@ func (p *pool) enqueue(t task) {
 	}
 
 	p.wg.Add(1)
+	// Fast path: enqueue when the buffer has room; this never drops.
 	select {
 	case p.tasks <- t:
+		return
+	default:
+	}
+	// Slow path: buffer full. Wait briefly for a slot so a fast-draining pool
+	// can absorb more tasks than the buffer depth, but bound the wait with the
+	// throttle ticker and done so a hung endpoint that wedges the workers can't
+	// stall the event path. On timeout, drop.
+	select {
+	case p.tasks <- t:
+		return
 	case <-p.done:
+		p.wg.Done()
+		p.drop(t)
+	case <-p.dropThrottle.C:
 		p.wg.Done()
 		p.drop(t)
 	}
@@ -257,6 +279,9 @@ func Close() {
 	p.closeOnce.Do(func() {
 		p.closing.Store(true)
 		close(p.done)
+		if p.dropThrottle != nil {
+			p.dropThrottle.Stop()
+		}
 	})
 	p.workerWg.Wait()
 }
