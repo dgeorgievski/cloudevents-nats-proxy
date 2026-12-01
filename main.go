@@ -12,11 +12,11 @@ import (
 	conlogger "github.com/gin-contrib/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog"
-	apiv1 "gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/api/v1"
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/config"
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/logger"
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/nats"
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/version"
+	apiv1 "github.com/dgeorgievski/nats-events-proxy/pkg/api/v1"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/logger"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/nats"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/version"
 )
 
 var log zerolog.Logger = logger.

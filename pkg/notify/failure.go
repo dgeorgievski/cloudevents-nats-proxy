@@ -3,8 +3,8 @@ package notify
 import (
 	restyv2 "github.com/go-resty/resty/v2"
 	"github.com/rs/zerolog"
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/config"
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/logger"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/logger"
 )
 
 var (

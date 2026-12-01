@@ -1,4 +1,4 @@
-module gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy
+module github.com/dgeorgievski/nats-events-proxy
 
 go 1.25.0
 

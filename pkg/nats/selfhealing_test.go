@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/config"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
 )
 
 // closeEnc safely closes the package-level encoded conn, if any, so a test

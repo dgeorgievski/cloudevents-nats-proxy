@@ -12,7 +12,7 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats-server/v2/test"
 	"github.com/nats-io/nats.go"
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/config"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
 )
 
 // sampleStreams and sampleConsumers describe the config Setup/SetupStreamsConsumers

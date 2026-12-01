@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/config"
-	"gitlab.casa-systems.com/dimitar.georgievski/nats-events-proxy/pkg/notify"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/notify"
 )
 
 const (
