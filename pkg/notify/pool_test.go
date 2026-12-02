@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -19,9 +20,9 @@ import (
 type sinkMode int32
 
 const (
-	sinkOK sinkMode = iota      // respond 200 immediately
-	sinkHang                    // never respond (blocks until the client times out)
-	sinkFailThenOK              // respond 5xx for the first N posts, then 200
+	sinkOK         sinkMode = iota // respond 200 immediately
+	sinkHang                       // never respond (blocks until the client times out)
+	sinkFailThenOK                 // respond 5xx for the first N posts, then 200
 )
 
 var (
@@ -46,8 +47,12 @@ func startTestSink() {
 		testConns.Add(1)
 		switch sinkMode(testSinkMode.Load()) {
 		case sinkHang:
-			// Block until the client disconnects (resty's client timeout
-			// cancels the request context), so no response is ever written.
+			// net/http defers its client-disconnect detection (the background read
+			// that cancels the request context) until the request body is fully
+			// consumed, so drain it here. Then block until the client disconnects
+			// (resty's client timeout cancels the request context), so no response
+			// is ever written.
+			io.Copy(io.Discard, r.Body)
 			<-r.Context().Done()
 			return
 		case sinkFailThenOK:
@@ -187,11 +192,11 @@ func TestNonBlockingEnqueueOnFullQueue(t *testing.T) {
 	startTestSink()
 	setSinkMode(sinkHang)
 	config.Conf.Notify = config.Notify{
-		ErrURL:     testSink.URL,
-		AppName:    "test",
-		Timeout:    250 * time.Millisecond,
-		PoolSize:   1,
-		QueueSize:  2,
+		ErrURL:    testSink.URL,
+		AppName:   "test",
+		Timeout:   250 * time.Millisecond,
+		PoolSize:  1,
+		QueueSize: 2,
 	}
 	resetPool(1, 2)
 	Start()
@@ -280,19 +285,19 @@ func TestBoundedGoroutinesUnderRepeatedFailures(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	Drain(ctx)
-		time.Sleep(300 * time.Millisecond)
-		if runtime.NumGoroutine() > base+10 {
-			var bb []byte
-			for sz := 1 << 20; ; sz *= 2 {
-				bb = make([]byte, sz)
-				m := runtime.Stack(bb, true)
-				if m < sz {
-					bb = bb[:m]
-					break
-				}
+	time.Sleep(300 * time.Millisecond)
+	if runtime.NumGoroutine() > base+10 {
+		var bb []byte
+		for sz := 1 << 20; ; sz *= 2 {
+			bb = make([]byte, sz)
+			m := runtime.Stack(bb, true)
+			if m < sz {
+				bb = bb[:m]
+				break
 			}
-			t.Logf("AFTER_DRAIN_DUMP (after 300ms):\n%s", string(bb))
 		}
+		t.Logf("AFTER_DRAIN_DUMP (after 300ms):\n%s", string(bb))
+	}
 
 	if got := runtime.NumGoroutine(); got > base+10 {
 		t.Fatalf("goroutines did not return to baseline after Drain: got %d, base %d", got, base)
@@ -323,7 +328,10 @@ func TestDrainFlushesQueued(t *testing.T) {
 	resetPool(2, 16)
 	Start()
 
-	const n = 20
+	// n == QueueSize: every post fits the buffer, so none is dropped at enqueue.
+	// That isolates this assertion on Drain flushing the queue from the
+	// enqueue-drop behavior covered by TestNonBlockingEnqueueOnFullQueue.
+	const n = 16
 	for range n {
 		NotifyFailure("nats", "flush", "msg")
 	}

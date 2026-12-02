@@ -115,9 +115,8 @@ func (p *pool) startWorkers() {
 
 // enqueue is non-blocking: it hands a task to the pool and returns promptly,
 // even when the queue is full. When the buffer has room it enqueues immediately;
-// when full it waits briefly for a slot (so a fast-draining pool can absorb more
-// than the buffer depth) but never longer than the throttle tick — beyond that it
-// drops the task and rate-limits a warning, so the event path never blocks.
+// when full it drops the task (and rate-limits a warning) so the event path
+// never blocks.
 func (p *pool) enqueue(t task) {
 	p.once.Do(p.init)
 
