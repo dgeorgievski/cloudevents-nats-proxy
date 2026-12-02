@@ -31,10 +31,7 @@ WORKDIR /app
 
 COPY --from=builder --chown=app:app /app/bin/nats-events-proxy /app/nats-events-proxy
 
-# wide privilges to others (world) needed for tilt 
-# to copy binary into the running container
-RUN chown -R app:app /app \
-    && chmod -R o+wwx /app
+RUN chown -R app:app /app
 
 USER app:app
 
