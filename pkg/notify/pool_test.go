@@ -415,3 +415,41 @@ func TestFailThenOKRetries(t *testing.T) {
 	}
 	Close()
 }
+
+// TestStartCreatesTaskChannel exercises the real Start()/init() path (not
+// resetPool): a pool built like the package-level var p — no task channel yet —
+// must have its channel allocated on Start so failures are posted, not dropped.
+func TestStartCreatesTaskChannel(t *testing.T) {
+	startTestSink()
+	setSinkMode(sinkOK)
+	config.Conf.Notify = config.Notify{
+		ErrURL:       testSink.URL,
+		AppName:      "test",
+		Timeout:      100 * time.Millisecond,
+		RetryCount:   1,
+		RetryMaxTime: 20 * time.Millisecond,
+		PoolSize:     2,
+		QueueSize:    8,
+	}
+	Close()
+	// Rebuild the pool exactly like the package-level var p: no task channel yet.
+	p = &pool{
+		done:  make(chan struct{}),
+		size:  config.Conf.Notify.PoolSize,
+		queue: config.Conf.Notify.QueueSize,
+		log:   logger.MyLogger.With().Str("pkg", "notify").Logger(),
+	}
+
+	Start()
+	defer Close()
+
+	NotifyFailure("nats", "realpath", "msg")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	Drain(ctx)
+
+	if got := testPosts.Load(); got < 1 {
+		t.Fatalf("Start()/init() must allocate the task channel and post failures, got %d posts", got)
+	}
+}

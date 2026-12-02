@@ -100,6 +100,9 @@ func Start() {
 func (p *pool) init() {
 	p.client = restyv2.New()
 	p.applySettings()
+	// Allocate the task channel here (the var-p initializer omits it, mirroring
+	// production): a nil channel would drop every enqueue and wedge the workers.
+	p.tasks = make(chan task, p.queue)
 	p.startWorkers()
 }
 
@@ -280,7 +283,11 @@ func Drain(ctx context.Context) {
 // Close waits for them.
 func Close() {
 	p.closeOnce.Do(func() {
+		// Set closing under dropMu, matching Drain, so enqueue's closing-check +
+		// wg.Add stays serialized against any concurrent WaitGroup use.
+		p.dropMu.Lock()
 		p.closing.Store(true)
+		p.dropMu.Unlock()
 		close(p.done)
 	})
 	p.workerWg.Wait()
