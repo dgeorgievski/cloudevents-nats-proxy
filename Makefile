@@ -40,7 +40,7 @@ fast-docker:
 	-o bin/${NAME}
 
 	docker build -t $(DOCKER_IMAGE_NAME):$(VERSION) -f Dockerfile.tilt .
-	rm -fr bin/*
+
 
 test-docker:
 	@echo "Coming soon"

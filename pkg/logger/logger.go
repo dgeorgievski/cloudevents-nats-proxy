@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rs/zerolog"
 	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
+	"github.com/rs/zerolog"
 )
 
 var MyLogger zerolog.Logger
