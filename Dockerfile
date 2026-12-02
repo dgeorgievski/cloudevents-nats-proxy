@@ -1,4 +1,4 @@
-FROM docker.artifactory.casa-systems.com/golang:1.22-alpine AS builder
+FROM docker.artifactory.casa-systems.com/golang:1.26-alpine AS builder
 
 RUN apk --no-cache add build-base
 

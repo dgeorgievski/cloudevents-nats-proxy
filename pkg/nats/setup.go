@@ -135,33 +135,29 @@ func connectWithRetry(ctx context.Context, opts nats.Options, setup SetupOptions
 	return nil, fmt.Errorf("failed to connect to NATS after %d attempts: %w", maxRetries+1, lastErr)
 }
 
-// wireConnection builds the encoded + JetStream connection, wires the
-// self-healing reconnect callbacks and stores the package-level state.
-func wireConnection(nc *nats.Conn, publishAsyncMaxPending int) error {
-	encConn, err := nats.NewEncodedConn(nc, nats.JSON_ENCODER)
-	if err != nil {
-		return fmt.Errorf("failed to create JSON encoder: %w", err)
-	}
+// wireConnection builds the JetStream connection, wires the self-healing
+// reconnect callbacks and stores the package-level state.
+func wireConnection(conn *nats.Conn, publishAsyncMaxPending int) error {
 
 	var jsOpts []nats.JSOpt
 	if publishAsyncMaxPending > 0 {
 		jsOpts = append(jsOpts, nats.PublishAsyncMaxPending(publishAsyncMaxPending))
 	}
 
-	jsCtx, err := encConn.Conn.JetStream(jsOpts...)
+	jsCtx, err := conn.JetStream(jsOpts...)
 	if err != nil {
 		return fmt.Errorf("failed to get jetstream context: %w", err)
 	}
 
 	mu.Lock()
 	js = jsCtx
-	enc = encConn
+	nc = conn
 	mu.Unlock()
 
 	isNatsConnected.Store(true)
 
 	log.Info().
-		Str("address", nc.ConnectedAddr()).
+		Str("address", conn.ConnectedAddr()).
 		Msg("Connected to NATS")
 
 	if err := SetupStreamsConsumers(); err != nil {
