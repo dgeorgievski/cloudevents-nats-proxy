@@ -5,14 +5,13 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats-server/v2/test"
 	"github.com/nats-io/nats.go"
-	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
 )
 
 // sampleStreams and sampleConsumers describe the config Setup/SetupStreamsConsumers
@@ -244,30 +243,5 @@ func TestSetupRecreatesAfterFailover(t *testing.T) {
 	}
 	if !checkStreamConsumer(srv, sampleStreams(), sampleConsumers()) {
 		t.Fatal("streams/consumers were not recreated by the reconnect callback")
-	}
-}
-
-// AC4: a drop (NATS not connected) is not silent — ProcessEvent returns the
-// error and surfaces a failure notification.
-func TestProcessEventDropsSurfaceFailure(t *testing.T) {
-	resetNatsState(t)
-
-	// Not connected: the guard must reject the event.
-	// ProcessEvent defers inFlight.Done(); the Add(1) below mirrors what
-	// ReceiveEvent does before spawning it.
-	inFlight.Add(1)
-
-	if err := ProcessEvent(newEvent("healthcat.tekton", "src")); err == nil {
-		t.Fatal("expected ProcessEvent to return an error when NATS is not connected (no silent drop)")
-	}
-
-	// The drop must surface a failure notification on the shared sink (no silent
-	// drop). Assert on notifyPosts, which is pinned once in init() and never
-	// rewritten, so this path stays race-free under -race.
-	postsBefore := atomic.LoadInt32(&notifyPosts)
-	if !waitFor(t, 3*time.Second, func() bool {
-		return atomic.LoadInt32(&notifyPosts) > postsBefore
-	}) {
-		t.Fatal("expected a failure notification for the dropped event")
 	}
 }

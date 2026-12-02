@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
 	"github.com/dgeorgievski/nats-events-proxy/pkg/notify"
+	"github.com/nats-io/nats.go"
 )
 
 const (
@@ -81,7 +81,7 @@ func Setup(ctx context.Context, opts SetupOptions) error {
 	nc, err := connectWithRetry(ctx, clientOpts, opts)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to connect to NATS")
-		go notify.NotifyFailure("nats", "NATS(Setup) failed to connect", err.Error())
+		notify.NotifyFailure("nats", "NATS(Setup) failed to connect", err.Error())
 		return err
 	}
 
@@ -184,7 +184,7 @@ func onReconnected() {
 	log.Info().Msg("NATS reconnected, recreating streams/consumers")
 	if e := SetupStreamsConsumers(); e != nil {
 		log.Error().Err(e).Msg("Reconnect: failed to recreate streams/consumers")
-		go notify.NotifyFailure("nats", "Reconnect recreate streams/consumers", e.Error())
+		notify.NotifyFailure("nats", "Reconnect recreate streams/consumers", e.Error())
 		return
 	}
 	isNatsConnected.Store(true)
@@ -196,7 +196,7 @@ func onClosed(nc *nats.Conn) {
 	log.Error().
 		Str("address", nc.ConnectedAddr()).
 		Msg("NATS connection closed unexpectedly")
-	go notify.NotifyFailure("nats", "NATS connection closed", "connection closed unexpectedly")
+	notify.NotifyFailure("nats", "NATS connection closed", "connection closed unexpectedly")
 }
 
 // SetupStreamsConsumers idempotently creates the configured streams and

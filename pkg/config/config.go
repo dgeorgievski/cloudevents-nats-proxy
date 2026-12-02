@@ -117,8 +117,16 @@ type ConsumerConfig struct {
 }
 
 type Notify struct {
-	AppName string
-	ErrURL  string
+	AppName             string        `json:"appName"`
+	ErrURL              string        `json:"errUrl"`
+	Timeout             time.Duration `json:"timeout"`
+	RetryCount          int           `json:"retryCount"`
+	RetryMaxTime        time.Duration `json:"retryMaxTime"`
+	MaxIdleConns        int           `json:"maxIdleConns"`
+	MaxIdleConnsPerHost int           `json:"maxIdleConnsPerHost"`
+	IdleConnTimeout     time.Duration `json:"idleConnTimeout"`
+	QueueSize           int           `json:"queueSize"`
+	PoolSize            int           `json:"poolSize"`
 }
 
 var (

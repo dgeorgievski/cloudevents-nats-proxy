@@ -9,14 +9,15 @@ import (
 	"syscall"
 	"time"
 
-	conlogger "github.com/gin-contrib/logger"
-	"github.com/gin-gonic/gin"
-	"github.com/rs/zerolog"
 	apiv1 "github.com/dgeorgievski/nats-events-proxy/pkg/api/v1"
 	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
 	"github.com/dgeorgievski/nats-events-proxy/pkg/logger"
 	"github.com/dgeorgievski/nats-events-proxy/pkg/nats"
+	"github.com/dgeorgievski/nats-events-proxy/pkg/notify"
 	"github.com/dgeorgievski/nats-events-proxy/pkg/version"
+	conlogger "github.com/gin-contrib/logger"
+	"github.com/gin-gonic/gin"
+	"github.com/rs/zerolog"
 )
 
 var log zerolog.Logger = logger.
@@ -86,6 +87,10 @@ func main() {
 		v1Group.POST("/event", apiv1.EventsHandler())
 	}
 
+	// Start the bounded notify worker pool so failure notifications flow
+	// through the pooled, time-bounded client. Lazy enqueue covers any call
+	// site that fires before this.
+	notify.Start()
 	if err := nats.Setup(context.Background(), nats.SetupOptions{
 		FailFast:               config.Conf.Nats.Setup.FailFast,
 		MaxRetries:             config.Conf.Nats.Setup.MaxRetries,
