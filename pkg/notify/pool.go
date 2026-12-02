@@ -27,7 +27,6 @@ const (
 	defaultQueueSize           = 256
 	defaultPoolSize            = 8
 	dropWarnInterval           = time.Minute
-	dropThrottleInterval       = 25 * time.Millisecond
 )
 
 // task is one fire-and-forget failure notification. It is the unit of work the
@@ -60,12 +59,6 @@ type pool struct {
 
 	closing atomic.Bool  // set on Drain/Close to reject new enqueues
 	dropped atomic.Int64 // dropped-on-full counter
-	// dropThrottle periodically unblocks enqueue's full-queue select so a hung
-	// endpoint that wedges the workers can't stall the event path; each tick with
-	// a full queue lets enqueue drop instead of waiting. Created in init, stopped
-	// in Close.
-	dropThrottle *time.Ticker
-
 	// done is closed once (via closeOnce) to signal workers to drain and exit.
 	// workerWg tracks the worker goroutines so Close can wait for them to stop.
 	once      sync.Once // guards init (client build + worker start)
@@ -105,7 +98,6 @@ func Start() {
 // by once so it runs at most once, whether triggered by Start() or the first
 // lazy enqueue.
 func (p *pool) init() {
-	p.dropThrottle = time.NewTicker(dropThrottleInterval)
 	p.client = restyv2.New()
 	p.applySettings()
 	p.startWorkers()
@@ -135,23 +127,16 @@ func (p *pool) enqueue(t task) {
 	}
 
 	p.wg.Add(1)
-	// Fast path: enqueue when the buffer has room; this never drops.
+	// Non-blocking backpressure: enqueue when the buffer has room, otherwise drop
+	// immediately. We never wait for a free slot — that would block the event
+	// path, and a hung endpoint wedging the workers must never stall event
+	// processing. Waiting up to a throttle tick (as a bounded-wait variant does)
+	// would make a burst of N enqueues against a saturated pool block for N ticks
+	// cumulatively, so we drop instead.
 	select {
 	case p.tasks <- t:
 		return
 	default:
-	}
-	// Slow path: buffer full. Wait briefly for a slot so a fast-draining pool
-	// can absorb more tasks than the buffer depth, but bound the wait with the
-	// throttle ticker and done so a hung endpoint that wedges the workers can't
-	// stall the event path. On timeout, drop.
-	select {
-	case p.tasks <- t:
-		return
-	case <-p.done:
-		p.wg.Done()
-		p.drop(t)
-	case <-p.dropThrottle.C:
 		p.wg.Done()
 		p.drop(t)
 	}
@@ -247,6 +232,7 @@ func (p *pool) applySettings() {
 			MaxIdleConns:        maxIdle,
 			MaxIdleConnsPerHost: maxIdlePerHost,
 			IdleConnTimeout:     idleTimeout,
+			DisableKeepAlives:   true,
 		}).
 		SetTimeout(timeout).
 		SetRetryCount(retryCount).
@@ -260,9 +246,10 @@ func Drain(ctx context.Context) {
 	p.closing.Store(true)
 	p.closeOnce.Do(func() { close(p.done) })
 
+	me := p
 	done := make(chan struct{})
 	go func() {
-		p.wg.Wait()
+		me.wg.Wait()
 		close(done)
 	}()
 
@@ -270,6 +257,12 @@ func Drain(ctx context.Context) {
 	case <-done:
 	case <-ctx.Done():
 	}
+	// Every post has now returned (or the ctx expired), so no connection is in
+	// flight: close any left idle by a hung sink. resty's per-attempt timeout does
+	// not close the underlying socket on a hung endpoint, so without this the
+	// client-side read goroutines and the server-side handlers linger until the
+	// idle-conn timeout — which would leave goroutines past Drain.
+	p.client.GetClient().CloseIdleConnections()
 }
 
 // Close stops the workers. It is idempotent and safe to call after Drain (the
@@ -279,9 +272,6 @@ func Close() {
 	p.closeOnce.Do(func() {
 		p.closing.Store(true)
 		close(p.done)
-		if p.dropThrottle != nil {
-			p.dropThrottle.Stop()
-		}
 	})
 	p.workerWg.Wait()
 }

@@ -280,6 +280,19 @@ func TestBoundedGoroutinesUnderRepeatedFailures(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	Drain(ctx)
+		time.Sleep(300 * time.Millisecond)
+		if runtime.NumGoroutine() > base+10 {
+			var bb []byte
+			for sz := 1 << 20; ; sz *= 2 {
+				bb = make([]byte, sz)
+				m := runtime.Stack(bb, true)
+				if m < sz {
+					bb = bb[:m]
+					break
+				}
+			}
+			t.Logf("AFTER_DRAIN_DUMP (after 300ms):\n%s", string(bb))
+		}
 
 	if got := runtime.NumGoroutine(); got > base+10 {
 		t.Fatalf("goroutines did not return to baseline after Drain: got %d, base %d", got, base)
