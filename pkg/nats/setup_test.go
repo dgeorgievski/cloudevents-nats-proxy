@@ -2,9 +2,7 @@ package nats
 
 import (
 	"context"
-	"fmt"
 	"net"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -44,7 +42,6 @@ func resetNatsState(t *testing.T) {
 	mu.Lock()
 	isNatsConnected.Store(false)
 	js = nil
-	enc = nil
 	mu.Unlock()
 }
 
@@ -63,39 +60,6 @@ func startNats(t *testing.T) *server.Server {
 		// calls sysmem.Memory() through an unsafe pointer cast that Go's -race
 		// checkptr rejects ("converted pointer straddles multiple allocations"),
 		// crashing every embedded server at startup under the race detector.
-		JetStreamMaxMemory: 1024 * 1024 * 1024,
-		JetStreamMaxStore:  1024 * 1024 * 1024,
-	}
-	srv := test.RunServer(opts)
-	t.Cleanup(srv.Shutdown)
-	return srv
-}
-
-// startNatsOnPort starts a JetStream server on a specific port, waiting for the
-// port to be released and retrying the bind. Used to simulate a failover onto
-// the same address the client reconnects to.
-func startNatsOnPort(t *testing.T, port int) *server.Server {
-	t.Helper()
-
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err == nil {
-			l.Close()
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-
-	opts := &server.Options{
-		Host:      "127.0.0.1",
-		Port:      port,
-		NoLog:     true,
-		NoSigs:    true,
-		JetStream: true,
-		StoreDir:  filepath.Join(t.TempDir(), "store"),
-		// Same fixed budget as startNats: avoids the sysmem.Memory() checkptr
-		// crash under -race (see startNats).
 		JetStreamMaxMemory: 1024 * 1024 * 1024,
 		JetStreamMaxStore:  1024 * 1024 * 1024,
 	}

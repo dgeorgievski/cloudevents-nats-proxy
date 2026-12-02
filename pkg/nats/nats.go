@@ -28,7 +28,6 @@ type ceSqlParsed struct {
 var (
 	js              nats.JetStreamContext
 	nc              *nats.Conn
-	enc             *nats.EncodedConn
 	isNatsConnected atomic.Bool
 	mu              sync.RWMutex
 	log             zerolog.Logger = logger.
@@ -299,17 +298,7 @@ func init() {
 	}
 	// retain the connection so Shutdown can drain/close it
 	nc = conn
-	enc, err := nats.NewEncodedConn(nc, nats.JSON_ENCODER)
-	if err != nil {
-		isNatsConnected.Store(false)
-		log.
-			Err(err).
-			Msg("Failed to created new JSON encoder")
-		notify.NotifyFailure("nats", "NATS(init) failed JSON encoder", err.Error())
-		return
-	}
-
-	js, err = enc.Conn.JetStream()
+	js, err = nc.JetStream()
 	if err != nil {
 		isNatsConnected.Store(false)
 		log.

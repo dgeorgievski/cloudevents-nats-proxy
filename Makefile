@@ -10,7 +10,6 @@ GIT_COMMIT:=$(shell git describe --dirty --always)
 VERSION:=$(shell grep 'VERSION' pkg/version/version.go | awk '{ print $$4 }' | tr -d '"')
 EXTRA_RUN_ARGS?=
 
-# docker push registry.github.com/dgeorgievski/5g-metrics
 run:
 	go run -ldflags "-s -w -X 'github.com/dgeorgievski/$(NAME)/pkg/version.REVISION=$(GIT_COMMIT)'" main.go  $(EXTRA_RUN_ARGS)
 
@@ -22,7 +21,7 @@ build:
 	GIT_COMMIT=$$(git rev-list -1 HEAD) && go build  -ldflags "-s -w -X 'github.com/dgeorgievski/$(NAME)/pkg/version.REVISION=$(GIT_COMMIT)'" -o ./bin/${NAME}
 
 tidy:
-	rm -f go.sum; go mod tidy -compat=1.19
+	rm -f go.sum; go mod tidy
 
 fmt:
 	gofmt -l -s -w ./

@@ -9,11 +9,11 @@ import (
 	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
 )
 
-// closeEnc safely closes the package-level encoded conn, if any, so a test
-// releases its NATS connection before the embedded server is shut down.
+// closeEnc safely closes the package-level connection, if any, so a test
+// releases its NATS connection.
 func closeEnc() {
 	mu.RLock()
-	e := enc
+	e := nc
 	mu.RUnlock()
 	if e != nil {
 		e.Close()
@@ -33,6 +33,7 @@ func TestIsNatsConnectedFlagReconnect(t *testing.T) {
 	srv := startNats(t)
 	defer srv.Shutdown()
 	port := srvPort(t, srv)
+
 	config.Conf.Nats.Port = port
 	config.Conf.Nats.StreamsConfig = sampleStreams()
 	config.Conf.Nats.ConsumersConfig = sampleConsumers()
@@ -75,7 +76,9 @@ func TestProcessEventSetupConcurrentNoRace(t *testing.T) {
 	resetNatsState(t)
 	srv := startNats(t)
 	defer srv.Shutdown()
-	config.Conf.Nats.Port = srvPort(t, srv)
+	port := srvPort(t, srv)
+
+	config.Conf.Nats.Port = port
 	config.Conf.Nats.StreamsConfig = sampleStreams()
 	config.Conf.Nats.ConsumersConfig = sampleConsumers()
 
@@ -90,7 +93,7 @@ func TestProcessEventSetupConcurrentNoRace(t *testing.T) {
 
 	// ProcessEvent reads the shared JetStream state (read lock) and the
 	// isNatsConnected flag. With no routing filters it returns without publishing.
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
