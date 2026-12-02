@@ -20,10 +20,10 @@ import (
 const (
 	defaultTimeout             = 15 * time.Second
 	defaultRetryCount          = 3
-	defaultRetryMaxTime        = 30 * time.Second
+	defaultRetryMaxTime        = 5 * time.Second // cap retry back-off so a slow/hung sink cannot wedge the pool for minutes
 	defaultMaxIdleConns        = 32
 	defaultMaxIdleConnsPerHost = 16
-	defaultIdleConnTimeout     = 30 * time.Second
+	defaultIdleConnTimeout     = 5 * time.Second // reap idle/stuck connections quickly instead of after 30s
 	defaultQueueSize           = 256
 	defaultPoolSize            = 8
 	dropWarnInterval           = time.Minute
@@ -42,8 +42,9 @@ type task struct {
 //
 // All goroutines are owned by the pool: callers never spawn their own. The
 // resty client is touched only by the fixed set of workers (resty Client is
-// concurrency-safe), so no mutex guards it. Shared state is limited to the
-// channel plus atomics, keeping the pool race-free.
+// concurrency-safe), so no mutex guards it. The closing gate and the WaitGroup
+// counter are guarded by dropMu (so enqueue's Add cannot race Drain's Wait);
+// the rest stays atomic, keeping the pool race-free.
 type pool struct {
 	tasks chan task      // buffered, depth = QueueSize
 	wg    sync.WaitGroup // tracks queued + in-flight tasks (for Drain)
@@ -59,7 +60,6 @@ type pool struct {
 
 	closing atomic.Bool  // set on Drain/Close to reject new enqueues
 	dropped atomic.Int64 // dropped-on-full counter
-	// done is closed once (via closeOnce) to signal workers to drain and exit.
 	// workerWg tracks the worker goroutines so Close can wait for them to stop.
 	once      sync.Once // guards init (client build + worker start)
 	closeOnce sync.Once // guards close(done)
@@ -120,12 +120,18 @@ func (p *pool) startWorkers() {
 func (p *pool) enqueue(t task) {
 	p.once.Do(p.init)
 
+	// Hold dropMu across the closing check and wg.Add so it can neither race
+	// with Drain's closing.Store(true)+wg.Wait (an Add against a zero counter
+	// is a Go 1.27 WaitGroup panic) nor with drop()'s own dropMu use.
+	p.dropMu.Lock()
 	if p.closing.Load() {
+		p.dropMu.Unlock()
 		p.drop(t)
 		return
 	}
-
 	p.wg.Add(1)
+	p.dropMu.Unlock()
+
 	// Non-blocking backpressure: enqueue when the buffer has room, otherwise drop
 	// immediately. We never wait for a free slot — that would block the event
 	// path, and a hung endpoint wedging the workers must never stall event
@@ -222,16 +228,17 @@ func (p *pool) applySettings() {
 	idleTimeout := withDefault(n.IdleConnTimeout, defaultIdleConnTimeout)
 
 	// resty v2.15 exposes idle-conn knobs only via the transport, so build one
-	// and hand it to the client. The client's own timeout is per-attempt
-	// (httpClient.Timeout), which bounds each POST; the retry backoff is capped
-	// by RetryMaxWaitTime, so the worst-case POST lifetime is finite:
-	// (RetryCount+1) x Timeout + RetryCount x RetryMaxWaitTime.
+	// and hand it to the client. Keep-alives are enabled (DisableKeepAlives left
+	// unset) so the idle-conn knobs take effect and connections are reused;
+	// CloseIdleConnections() in Drain reaps any stuck connections. The client's
+	// own timeout is per-attempt (httpClient.Timeout), which bounds each POST;
+	// the retry back-off is capped by RetryMaxWaitTime, so the worst-case POST
+	// lifetime is finite: (RetryCount+1) x Timeout + RetryCount x RetryMaxWaitTime.
 	p.client.
 		SetTransport(&http.Transport{
 			MaxIdleConns:        maxIdle,
 			MaxIdleConnsPerHost: maxIdlePerHost,
 			IdleConnTimeout:     idleTimeout,
-			DisableKeepAlives:   true,
 		}).
 		SetTimeout(timeout).
 		SetRetryCount(retryCount).
@@ -242,7 +249,11 @@ func (p *pool) applySettings() {
 // for all queued/in-flight tasks to be processed. It is idempotent. A hung
 // notify endpoint cannot wedge the queue here: every post has a finite timeout.
 func Drain(ctx context.Context) {
+	// Set closing under dropMu so it is ordered before wg.Wait below and cannot
+	// race with enqueue's closing-check + wg.Add.
+	p.dropMu.Lock()
 	p.closing.Store(true)
+	p.dropMu.Unlock()
 	p.closeOnce.Do(func() { close(p.done) })
 
 	me := p
