@@ -9,7 +9,7 @@ import (
 
 	cesqlparser "github.com/cloudevents/sdk-go/sql/v2/parser"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
-	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
 )
 
 // newEvent builds a minimal CloudEvent for routing-evaluation tests.

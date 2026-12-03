@@ -81,7 +81,7 @@ FROM docker.artifactory.casa-systems.com/alpine:3.21
 # Modify fast-docker to keep the binary after build
 fast-docker:
 	CGO_ENABLED=0 go build -installsuffix cgo \
-		-ldflags "-s -w -X 'github.com/dgeorgievski/$(NAME)/pkg/version.REVISION=$(GIT_COMMIT)'" \
+		-ldflags "-s -w -X '$(MODULE)/pkg/version.REVISION=$(GIT_COMMIT)'" \
 		-o bin/${NAME}
 	docker build -t $(DOCKER_IMAGE_NAME):$(VERSION) -f Dockerfile.tilt .
 	# REMOVED: rm -fr bin/*

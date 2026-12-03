@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
 	"github.com/rs/zerolog"
 )
 

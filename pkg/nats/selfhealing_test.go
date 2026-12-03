@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
 )
 
 // closeEnc safely closes the package-level connection, if any, so a test

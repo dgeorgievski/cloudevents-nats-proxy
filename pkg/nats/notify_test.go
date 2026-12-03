@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 
-	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
 )
 
 // notifySink is the single endpoint every fire-and-forget notify.NotifyFailure

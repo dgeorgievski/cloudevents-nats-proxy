@@ -24,7 +24,7 @@ spec:
     spec:
       containers:
       - name: nats-events-proxy
-        image: registry.github.com/dgeorgievski/nats-events-proxy:latest
+        image: ghcr.io/dgeorgievski/cloudevents-nats-proxy:latest
         imagePullPolicy: IfNotPresent
         livenessProbe:
           failureThreshold: 3

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats-server/v2/test"
 	"github.com/nats-io/nats.go"

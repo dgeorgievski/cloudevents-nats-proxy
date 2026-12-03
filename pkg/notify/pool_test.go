@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
-	"github.com/dgeorgievski/nats-events-proxy/pkg/logger"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/logger"
 )
 
 // sinkMode selects how the test notify endpoint behaves.

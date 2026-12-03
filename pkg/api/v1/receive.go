@@ -15,8 +15,8 @@ import (
 	"github.com/cloudevents/sdk-go/v2/binding"
 	client "github.com/cloudevents/sdk-go/v2/client"
 	thttp "github.com/cloudevents/sdk-go/v2/protocol/http"
-	"github.com/dgeorgievski/nats-events-proxy/pkg/logger"
-	tknats "github.com/dgeorgievski/nats-events-proxy/pkg/nats"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/logger"
+	tknats "github.com/dgeorgievski/cloudevents-nats-proxy/pkg/nats"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog"
 )
