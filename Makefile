@@ -52,11 +52,22 @@ push-docker:
 version-get:
 	@echo "Current version $(VERSION)"
 
+.PHONY: version-set
 version-set:
 	@next="$(TAG)" && \
 	current="$(VERSION)" && \
-	/usr/bin/sed -i "s/$$current/$$next/g" pkg/version/version.go && \
-	/usr/bin/sed -i "s/$$current/$$next/g" deployment/kustomize/nats-events-proxy/overlays/cicd/kustomization.yaml && \
+	escaped="$$(printf '%s' "$$current" | sed 's/\./\\./g')" && \
+	grep -qF "$$current" pkg/version/version.go && \
+	vtmp="$$(mktemp)" && \
+	trap 'rm -f "$$vtmp" "$$ktmp"' EXIT && \
+	sed "s/$$escaped/$$next/g" pkg/version/version.go > "$$vtmp" && \
+	grep -qF "$$next" "$$vtmp" && \
+	ktmp="$$(mktemp)" && \
+	sed -E "s/^([[:space:]]*newTag:[[:space:]]*).*/\1$$next/" deployment/kustomize/nats-events-proxy/overlays/cicd/kustomization.yaml > "$$ktmp" && \
+	grep -qF "newTag: $$next" "$$ktmp" && \
+	cat "$$vtmp" > pkg/version/version.go && \
+	cat "$$ktmp" > deployment/kustomize/nats-events-proxy/overlays/cicd/kustomization.yaml && \
+	rm "$$vtmp" "$$ktmp" && \
 	echo "Version $$next set in code and kustomize"
 
 tag:
