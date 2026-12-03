@@ -202,7 +202,7 @@ func onClosed(nc *nats.Conn) {
 // to repeat at boot and on every reconnect. Duplicate configs (by name) are
 // skipped.
 func SetupStreamsConsumers() error {
-	jsCtx, ok := jetStreamEnc()
+	jsCtx, ok := jetStreamFull()
 	if !ok {
 		return fmt.Errorf("jetstream context not available")
 	}

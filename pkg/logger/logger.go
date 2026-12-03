@@ -13,30 +13,35 @@ import (
 
 var MyLogger zerolog.Logger
 
-func init() {
-	// https://pkg.go.dev/github.com/rs/zerolog@v1.29.1#Level
-	switch config.Conf.Server.LogLevel {
+// levelFor maps the configured log-level string to a zerolog.Level.
+// https://pkg.go.dev/github.com/rs/zerolog@v1.29.1#Level
+func levelFor(s string) zerolog.Level {
+	switch s {
 	case "info":
-		zerolog.SetGlobalLevel(zerolog.InfoLevel)
+		return zerolog.InfoLevel
 	case "debug":
-		zerolog.SetGlobalLevel(zerolog.DebugLevel)
+		return zerolog.DebugLevel
 	case "warn":
-		zerolog.SetGlobalLevel(zerolog.WarnLevel)
+		return zerolog.WarnLevel
 	case "error":
-		zerolog.SetGlobalLevel(zerolog.ErrorLevel)
+		return zerolog.ErrorLevel
 	case "fatal":
-		zerolog.SetGlobalLevel(zerolog.FatalLevel)
+		return zerolog.FatalLevel
 	case "panic":
-		zerolog.SetGlobalLevel(zerolog.PanicLevel)
+		return zerolog.PanicLevel
 	case "no":
-		zerolog.SetGlobalLevel(zerolog.NoLevel)
+		return zerolog.NoLevel
 	case "disabled":
-		zerolog.SetGlobalLevel(zerolog.Disabled)
+		return zerolog.Disabled
 	case "trace":
-		zerolog.SetGlobalLevel(zerolog.TraceLevel)
+		return zerolog.TraceLevel
 	default:
-		zerolog.SetGlobalLevel(zerolog.InfoLevel)
+		return zerolog.InfoLevel
 	}
+}
+
+func init() {
+	zerolog.SetGlobalLevel(levelFor(config.Conf.Server.LogLevel))
 
 	output := zerolog.ConsoleWriter{Out: os.Stdout, TimeFormat: time.RFC3339}
 	output.FormatLevel = func(i interface{}) string {

@@ -19,6 +19,12 @@ import (
 	"sync/atomic"
 )
 
+// jsPublisher is the minimal slice of nats.JetStreamContext the publish path
+// needs. Tests inject a mock implementing just this method.
+type jsPublisher interface {
+	PublishAsync(subj string, data []byte, opts ...nats.PubOpt) (nats.PubAckFuture, error)
+}
+
 type ceSqlParsed struct {
 	name   string
 	target string
@@ -26,7 +32,7 @@ type ceSqlParsed struct {
 }
 
 var (
-	js              nats.JetStreamContext
+	js              jsPublisher
 	nc              *nats.Conn
 	isNatsConnected atomic.Bool
 	mu              sync.RWMutex
@@ -44,10 +50,27 @@ var (
 // jetStreamEnc returns the current JetStream context and whether it is
 // available, under a read lock. It is the single accessor for the package-level
 // JetStream state so Publish and Setup can be called concurrently.
-func jetStreamEnc() (nats.JetStreamContext, bool) {
+func jetStreamEnc() (jsPublisher, bool) {
 	mu.RLock()
 	defer mu.RUnlock()
 	return js, js != nil
+}
+
+// jetStreamFull returns the current full JetStream context for stream/consumer
+// setup, derived from the retained connection under the same read lock. It is
+// kept separate from jetStreamEnc() so the publish path can depend on the
+// narrow jsPublisher interface while Setup still needs AddStream/AddConsumer.
+func jetStreamFull() (nats.JetStreamContext, bool) {
+	mu.RLock()
+	defer mu.RUnlock()
+	if nc == nil {
+		return nil, false
+	}
+	ctx, err := nc.JetStream()
+	if err != nil {
+		return nil, false
+	}
+	return ctx, true
 }
 
 // Hand over the event to ProcessEvent and return
@@ -243,9 +266,13 @@ func DumpEvent(event cloudevents.Event) error {
 	return nil
 }
 
-func init() {
-	// parse CE filters to make evaluation fast
-	for _, e := range config.Conf.Routing.Filters {
+// parseRoutingFilters parses each routing filter's CEL expression once at
+// package load so evaluation is fast. Filters whose CEL fails to parse are
+// logged, surfaced via notify.NotifyFailure and skipped, exactly as the boot
+// path did before the extraction.
+func parseRoutingFilters(filters []config.FilterRule) []ceSqlParsed {
+	parsed := make([]ceSqlParsed, 0, len(filters))
+	for _, e := range filters {
 		expression, err := cesqlparser.Parse(e.Cel)
 		if err != nil {
 			log.
@@ -255,12 +282,18 @@ func init() {
 			notify.NotifyFailure("nats", "NATS(init) routing filters parse error", err.Error())
 			continue
 		}
-		ceSql = append(ceSql, ceSqlParsed{
+		parsed = append(parsed, ceSqlParsed{
 			name:   e.Name,
 			target: e.Target,
 			exp:    expression,
 		})
 	}
+	return parsed
+}
+
+func init() {
+	// parse CE filters to make evaluation fast
+	ceSql = parseRoutingFilters(config.Conf.Routing.Filters)
 
 	natsAddress := fmt.Sprintf("%s:%d",
 		config.Conf.Nats.Url,
