@@ -1,40 +1,32 @@
-FROM docker.artifactory.casa-systems.com/golang:1.26-alpine AS builder
+# syntax=docker/dockerfile:1
+FROM golang:1.26-alpine AS builder
 
-RUN apk --no-cache add build-base
+WORKDIR /src
 
-RUN go env -w GOCACHE=/go-cache
-RUN go env -w GOMODCACHE=/gomod-cache
-
-WORKDIR /app
+# Keep dependency resolution in its own layer for better build-cache reuse.
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
 
 COPY . .
 
-RUN --mount=type=cache,target=/gomod-cache\
-     go mod download
+ARG REVISION=unknown
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux go build \
+      -trimpath \
+      -ldflags="-s -w -X github.com/dgeorgievski/cloudevents-nats-proxy/pkg/version.REVISION=${REVISION}" \
+      -o /out/cloudevents-nats-proxy .
 
-RUN --mount=type=cache,target=/gomod-cache \
-    --mount=type=cache,target=/go-cache \
-     go build -o bin/nats-events-proxy
+FROM alpine:3.21
 
-FROM docker.artifactory.casa-systems.com/alpine:3.19
-
-LABEL maintainer="dimitar.georgievski"
-
-# uid=100(app) gid=101(app) groups=101(app),101(app)
-RUN addgroup -S app \
-    && adduser -S -G app app \
-    && apk --no-cache add ca-certificates curl netcat-openbsd tzdata \
-    && cp /usr/share/zoneinfo/UTC /etc/localtime \
-    && echo "Etc/UTC" > /etc/timezone
+RUN apk --no-cache add ca-certificates \
+    && addgroup -S -g 10001 app \
+    && adduser -S -D -H -u 10001 -G app app
 
 WORKDIR /app
+COPY --from=builder --chown=10001:10001 /out/cloudevents-nats-proxy ./cloudevents-nats-proxy
+COPY --chown=10001:10001 etc/config.yaml ./etc/config.yaml
 
-COPY --from=builder --chown=app:app /app/bin/nats-events-proxy /app/nats-events-proxy
-
-RUN chown -R app:app /app
-
-USER app:app
-
+USER 10001:10001
 EXPOSE 8080
-
-CMD ["./nats-events-proxy"]
+ENTRYPOINT ["/app/cloudevents-nats-proxy"]

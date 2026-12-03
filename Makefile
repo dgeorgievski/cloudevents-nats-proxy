@@ -5,7 +5,7 @@
 TAG?=latest
 NAME:=nats-events-proxy
 MODULE:=github.com/dgeorgievski/cloudevents-nats-proxy
-DOCKER_REPOSITORY:=ghcr.io/dgeorgievski
+DOCKER_REPOSITORY:=docker.io/dgeorgievski
 IMAGE_NAME:=cloudevents-nats-proxy
 DOCKER_IMAGE_NAME:=$(DOCKER_REPOSITORY)/$(IMAGE_NAME)
 GIT_COMMIT:=$(shell git describe --dirty --always)
@@ -56,10 +56,8 @@ version-set:
 	@next="$(TAG)" && \
 	current="$(VERSION)" && \
 	/usr/bin/sed -i "s/$$current/$$next/g" pkg/version/version.go && \
-	/usr/bin/sed -i "s/appVersion: \"$$current\"/appVersion: \"$$next\"/g" deployment/helm/${NAME}/Chart.yaml && \
-	/usr/bin/sed -i "s/tag: \"$$current\"/tag: \"$$next\"/g" deployment/helm/${NAME}/values.yaml && \
 	/usr/bin/sed -i "s/$$current/$$next/g" deployment/kustomize/nats-events-proxy/overlays/cicd/kustomization.yaml && \
-	echo "Version $$next set in code and helm"
+	echo "Version $$next set in code and kustomize"
 
 tag:
 	git tag $(VERSION)
