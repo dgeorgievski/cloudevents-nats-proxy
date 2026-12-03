@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -160,6 +161,7 @@ func init() {
 	// input - ENV
 	// TODO - some manual value mapping due to dot delimited fields of maps
 	viper.SetEnvPrefix("casa_5g")
+	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	viper.AutomaticEnv()
 
 	// input - CLI flags
