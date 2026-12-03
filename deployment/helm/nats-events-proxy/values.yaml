@@ -5,7 +5,7 @@
 replicaCount: 3
 
 image:
-  repository: registry.github.com/dgeorgievski/nats-events-proxy
+  repository: ghcr.io/dgeorgievski/cloudevents-nats-proxy
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
   tag: "1.16.15"

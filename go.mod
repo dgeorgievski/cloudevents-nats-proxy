@@ -1,4 +1,4 @@
-module github.com/dgeorgievski/nats-events-proxy
+module github.com/dgeorgievski/cloudevents-nats-proxy
 
 go 1.26.10
 

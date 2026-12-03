@@ -4,21 +4,23 @@
 
 TAG?=latest
 NAME:=nats-events-proxy
-DOCKER_REPOSITORY:=registry.github.com/dgeorgievski
-DOCKER_IMAGE_NAME:=$(DOCKER_REPOSITORY)/$(NAME)
+MODULE:=github.com/dgeorgievski/cloudevents-nats-proxy
+DOCKER_REPOSITORY:=ghcr.io/dgeorgievski
+IMAGE_NAME:=cloudevents-nats-proxy
+DOCKER_IMAGE_NAME:=$(DOCKER_REPOSITORY)/$(IMAGE_NAME)
 GIT_COMMIT:=$(shell git describe --dirty --always)
 VERSION:=$(shell grep 'VERSION' pkg/version/version.go | awk '{ print $$4 }' | tr -d '"')
 EXTRA_RUN_ARGS?=
 
 run:
-	go run -ldflags "-s -w -X 'github.com/dgeorgievski/$(NAME)/pkg/version.REVISION=$(GIT_COMMIT)'" main.go  $(EXTRA_RUN_ARGS)
+	go run -ldflags "-s -w -X '$(MODULE)/pkg/version.REVISION=$(GIT_COMMIT)'" main.go  $(EXTRA_RUN_ARGS)
 
 .PHONY: test
 test:
 	go test ./... -coverprofile cover.out
 
 build:
-	GIT_COMMIT=$$(git rev-list -1 HEAD) && go build  -ldflags "-s -w -X 'github.com/dgeorgievski/$(NAME)/pkg/version.REVISION=$(GIT_COMMIT)'" -o ./bin/${NAME}
+	GIT_COMMIT=$$(git rev-list -1 HEAD) && go build  -ldflags "-s -w -X '$(MODULE)/pkg/version.REVISION=$$GIT_COMMIT'" -o ./bin/${NAME}
 
 tidy:
 	rm -f go.sum; go mod tidy
@@ -34,8 +36,8 @@ build-docker:
 	 -t $(DOCKER_IMAGE_NAME):$(VERSION) .
 
 fast-docker:
-	CGO_ENABLED=0 go build -installsuffix cgo \
-	-ldflags "-s -w -X 'github.com/dgeorgievski/$(NAME)/pkg/version.REVISION=$(GIT_COMMIT)'" \
+	GIT_COMMIT=$$(git rev-list -1 HEAD) && CGO_ENABLED=0 go build -installsuffix cgo \
+	-ldflags "-s -w -X '$(MODULE)/pkg/version.REVISION=$$GIT_COMMIT'" \
 	-o bin/${NAME}
 
 	docker build -t $(DOCKER_IMAGE_NAME):$(VERSION) -f Dockerfile.tilt .

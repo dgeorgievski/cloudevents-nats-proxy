@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
-	"github.com/dgeorgievski/nats-events-proxy/pkg/notify"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/notify"
 	"github.com/nats-io/nats.go"
 )
 

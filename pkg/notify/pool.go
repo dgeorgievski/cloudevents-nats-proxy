@@ -10,8 +10,8 @@ import (
 	restyv2 "github.com/go-resty/resty/v2"
 	"github.com/rs/zerolog"
 
-	"github.com/dgeorgievski/nats-events-proxy/pkg/config"
-	"github.com/dgeorgievski/nats-events-proxy/pkg/logger"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/logger"
 )
 
 // Pool/client tuning defaults. Each is applied in applySettings when the
