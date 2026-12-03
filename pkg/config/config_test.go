@@ -91,3 +91,91 @@ func TestServerShutdownTimeoutFromEnv(t *testing.T) {
 		t.Fatalf("expected ShutdownTimeout 3s from env, got %v", cfg.Server.ShutdownTimeout)
 	}
 }
+
+// devConfigPath points at the checked-in development config so the test
+// exercises the real durations, stream/consumer fields and placement that
+// init() loads at boot.
+const devConfigPath = "../../etc/config-dev.yaml"
+
+// TestConfigUnmarshalDevFile verifies the dev config unmarshals into Config:
+// durations flow through viper -> mapstructure as time.Duration (highest-value
+// assertion), and placement/stream/consumer fields land in the right places.
+func TestConfigUnmarshalDevFile(t *testing.T) {
+	v := viper.New()
+	v.SetConfigFile(devConfigPath)
+	if err := v.ReadInConfig(); err != nil {
+		t.Fatalf("failed to read dev config: %v", err)
+	}
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("failed to unmarshal dev config: %v", err)
+	}
+
+	if cfg.Server.Port != 8080 {
+		t.Errorf("expected Server.Port 8080, got %d", cfg.Server.Port)
+	}
+
+	if len(cfg.Routing.Filters) != 4 {
+		t.Fatalf("expected 4 routing filters, got %d", len(cfg.Routing.Filters))
+	}
+	if cfg.Routing.Filters[0].Name != "healthcat.tekton" {
+		t.Errorf("expected first filter name healthcat.tekton, got %q", cfg.Routing.Filters[0].Name)
+	}
+
+	if cfg.Nats.Stream != "TEKTON" {
+		t.Errorf("expected Nats.Stream TEKTON, got %q", cfg.Nats.Stream)
+	}
+
+	if cfg.Nats.DumpEvents == nil || !cfg.Nats.DumpEvents.PrintReqFields {
+		t.Errorf("expected Nats.DumpEvents.PrintReqFields true, got %+v", cfg.Nats.DumpEvents)
+	}
+
+	if len(cfg.Nats.StreamsConfig) == 0 {
+		t.Fatal("expected StreamsConfig to be populated")
+	}
+	s := cfg.Nats.StreamsConfig[0]
+	if s.MaxAge != 12*time.Hour {
+		t.Errorf("expected StreamsConfig[0].MaxAge 12h, got %v", s.MaxAge)
+	}
+	if s.Storage != "memory" {
+		t.Errorf("expected StreamsConfig[0].Storage memory, got %q", s.Storage)
+	}
+	if s.Placement == nil {
+		t.Error("expected StreamsConfig[0].Placement to be populated")
+	}
+
+	if len(cfg.Nats.ConsumersConfig) == 0 {
+		t.Fatal("expected ConsumersConfig to be populated")
+	}
+	c := cfg.Nats.ConsumersConfig[0]
+	if c.AckWait != 5*time.Second {
+		t.Errorf("expected ConsumersConfig[0].AckWait 5s, got %v", c.AckWait)
+	}
+	if c.Heartbeat != 300*time.Second {
+		t.Errorf("expected ConsumersConfig[0].Heartbeat 300s, got %v", c.Heartbeat)
+	}
+	if c.ReplayPolicy != "instant" {
+		t.Errorf("expected ConsumersConfig[0].ReplayPolicy instant, got %q", c.ReplayPolicy)
+	}
+}
+
+// TestConfigEnvPortOverride verifies CASA_5G_SERVER.PORT flows through the
+// casa_5g prefix + AutomaticEnv path into Server.Port, mirroring the existing
+// ShutdownTimeout env test (scalar-type coverage for the prefix+replacer path).
+func TestConfigEnvPortOverride(t *testing.T) {
+	t.Setenv("CASA_5G_SERVER.PORT", "9090")
+
+	v := viper.New()
+	v.SetEnvPrefix("casa_5g")
+	v.AutomaticEnv()
+	v.BindPFlags(pflag.CommandLine)
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if cfg.Server.Port != 9090 {
+		t.Fatalf("expected Server.Port 9090 from env, got %d", cfg.Server.Port)
+	}
+}

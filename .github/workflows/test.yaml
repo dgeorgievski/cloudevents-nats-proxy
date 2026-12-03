@@ -1,0 +1,26 @@
+name: test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions: contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.4.0
+
+      - uses: actions/setup-go@v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: test
+        run: go test ./... -race -count=1 -coverprofile=cover.out -covermode=atomic
+
+      - name: coverage-gate
+        run: ./scripts/check-coverage.sh cover.out 70
