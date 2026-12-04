@@ -17,6 +17,7 @@ type Config struct {
 	Routing Routing `json:"routing"`
 	Nats    Nats
 	Notify  Notify
+	Metrics Metrics
 }
 
 type Server struct {
@@ -117,6 +118,12 @@ type ConsumerConfig struct {
 	SampleFrequency string
 }
 
+// Metrics controls the Prometheus /metrics endpoint.
+// Enabled defaults to true; setting it to false mounts no /metrics route.
+type Metrics struct {
+	Enabled bool `json:"enabled"`
+}
+
 type Notify struct {
 	AppName             string        `json:"appName"`
 	ErrURL              string        `json:"errUrl"`
@@ -168,6 +175,7 @@ func init() {
 	pflag.Int("server.port", 8080, "Service Port. Default: 8080")
 	pflag.String("server.logLevel", "debug", "Set global log level - info | debug. Default: debug")
 	pflag.Duration("server.shutdownTimeout", 10*time.Second, "Graceful shutdown timeout for HTTP server stop and NATS drain. Default: 10s")
+	pflag.Bool("metrics.enabled", true, "Expose Prometheus /metrics endpoint. Default: true")
 
 	pflag.Parse()
 	viper.BindPFlags(pflag.CommandLine)
@@ -207,6 +215,7 @@ func init() {
 		Str("natsUrl", Conf.Nats.Url).
 		Int("natsPort", Conf.Nats.Port).
 		Int("route_filters", len(Conf.Routing.Filters)).
+		Bool("metrics.enabled", Conf.Metrics.Enabled).
 		Msg("Config loaded successfully")
 
 }

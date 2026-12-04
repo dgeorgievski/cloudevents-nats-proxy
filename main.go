@@ -13,11 +13,13 @@ import (
 	apiv1 "github.com/dgeorgievski/cloudevents-nats-proxy/pkg/api/v1"
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/logger"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/metrics"
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/nats"
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/notify"
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/version"
 	conlogger "github.com/gin-contrib/logger"
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog"
 )
 
@@ -63,20 +65,18 @@ func gracefulShutdown(sigCh <-chan os.Signal, srv *http.Server, timeout time.Dur
 	return nil
 }
 
-func main() {
-
+// newRouter builds the gin engine with the production routes and middleware.
+// Extracted from main() so tests can drive the real wiring without starting a
+// listener or signal handler.
+func newRouter() *gin.Engine {
 	r := gin.New()
 	r.Use(conlogger.SetLogger(
 		conlogger.WithLogger(func(_c *gin.Context, _l zerolog.Logger) zerolog.Logger {
 			return log
 		}),
-		conlogger.WithSkipPath([]string{"/healthz"})))
+		conlogger.WithSkipPath([]string{"/healthz", "/metrics"})))
 
 	r.SetTrustedProxies(nil)
-
-	address := fmt.Sprintf("%s:%d",
-		config.Conf.Server.Host,
-		config.Conf.Server.Port)
 
 	r.GET("/", index)
 	r.POST("/", index)
@@ -85,8 +85,34 @@ func main() {
 
 	v1Group := r.Group("/api/v1")
 	{
-		v1Group.POST("/event", apiv1.EventsHandler())
+		v1Group.POST("/event", trackInFlight(apiv1.EventsHandler()))
 	}
+
+	if metrics.Enabled() {
+		metrics.Register()
+		r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	}
+
+	return r
+}
+
+// trackInFlight wraps the event handler so the events-in-flight gauge reflects
+// events currently being processed. It preserves the handler's behavior.
+func trackInFlight(next gin.HandlerFunc) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		metrics.IncInFlight()
+		defer metrics.DecInFlight()
+		next(c)
+	}
+}
+
+func main() {
+
+	r := newRouter()
+
+	address := fmt.Sprintf("%s:%d",
+		config.Conf.Server.Host,
+		config.Conf.Server.Port)
 
 	// Start the bounded notify worker pool so failure notifications flow
 	// through the pooled, time-bounded client. Lazy enqueue covers any call
@@ -108,6 +134,7 @@ func main() {
 		Dur("shutdownTimeout", config.Conf.Server.ShutdownTimeout).
 		Str("version", version.VERSION).
 		Str("revision", version.REVISION).
+		Bool("metrics.enabled", config.Conf.Metrics.Enabled).
 		Msg("Starting server")
 
 	srv := &http.Server{
