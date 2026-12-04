@@ -39,10 +39,6 @@ func TestDumpEventEnabledNoStdoutDump(t *testing.T) {
 // before the dead-code removal.
 func TestProcessEventDumpEnabledReturnsNil(t *testing.T) {
 	config.Conf.Nats.DumpEvents = &config.DumpEvents{PrintReqFields: true}
-	// ProcessEvent defers inFlight.Done(); the Add(1) below mirrors what
-	// ReceiveEvent does before spawning it.
-	inFlight.Add(1)
-
 	if err := ProcessEvent(newEvent("healthcat.tekton.x", "src")); err != nil {
 		t.Fatalf("ProcessEvent with DumpEvents enabled should return nil, got: %v", err)
 	}
@@ -53,10 +49,6 @@ func TestProcessEventDumpEnabledReturnsNil(t *testing.T) {
 // ProcessEvent returns the "NATS not connected" error instead of panicking.
 func TestProcessEventNoNatsReturnsError(t *testing.T) {
 	config.Conf.Nats.DumpEvents = nil
-	// ProcessEvent defers inFlight.Done(); the Add(1) below mirrors what
-	// ReceiveEvent does before spawning it.
-	inFlight.Add(1)
-
 	err := ProcessEvent(newEvent("healthcat.tekton.x", "src"))
 	if err == nil {
 		t.Fatal("expected 'NATS not connected' error when DumpEvents disabled and not connected")
@@ -119,10 +111,6 @@ func TestProcessEventDropsSurfaceFailure(t *testing.T) {
 	resetNatsState(t)
 
 	// Not connected: the guard must reject the event.
-	// ProcessEvent defers inFlight.Done(); the Add(1) below mirrors what
-	// ReceiveEvent does before spawning it.
-	inFlight.Add(1)
-
 	if err := ProcessEvent(newEvent("healthcat.tekton", "src")); err == nil {
 		t.Fatal("expected ProcessEvent to return an error when NATS is not connected (no silent drop)")
 	}

@@ -102,10 +102,6 @@ func TestProcessEventSetupConcurrentNoRace(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					// ProcessEvent defers inFlight.Done() (Shutdown drain), so balance
-					// each direct call here — this test invokes ProcessEvent directly,
-					// bypassing ReceiveEvent's inFlight.Add(1).
-					inFlight.Add(1)
 					_ = ProcessEvent(newEvent("healthcat.tekton", "src"))
 				}
 			}

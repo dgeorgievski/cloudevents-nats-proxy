@@ -73,18 +73,24 @@ func jetStreamFull() (nats.JetStreamContext, bool) {
 	return ctx, true
 }
 
-// Hand over the event to ProcessEvent and return
+// Hand over the event to ProcessEvent and return. The counter is incremented
+// before spawning so Shutdown can wait for this goroutine to finish; the
+// matching decrement lives in the spawned goroutine, not in ProcessEvent —
+// ProcessEvent is also called directly (e.g. by the CloudEvents SDK in the
+// HTTP handler), where a blind decrement would drive the counter negative.
 func ReceiveEvent(event cloudevents.Event) {
 	// Increment before spawning so Shutdown can wait for this goroutine to finish.
 	inFlight.Add(1)
-	go ProcessEvent(event)
+	go func() {
+		defer inFlight.Done()
+		ProcessEvent(event)
+	}()
 }
 
-// Process and push event into NATS strean
+// Process and push event into NATS strean. Called both directly (CloudEvents
+// SDK, synchronously in the HTTP handler) and from ReceiveEvent's spawned
+// goroutine; the in-flight counter is owned by ReceiveEvent, never here.
 func ProcessEvent(event cloudevents.Event) error {
-	// Covers all return paths (incl. DumpEvents / !isNatsConnected early returns)
-	// so Shutdown's Wait() accounts for this goroutine.
-	defer inFlight.Done()
 	if config.Conf.Nats.DumpEvents != nil && config.Conf.Nats.DumpEvents.PrintReqFields {
 		DumpEvent(event)
 		return nil
