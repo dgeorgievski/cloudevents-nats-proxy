@@ -84,6 +84,10 @@ func Setup(ctx context.Context, opts SetupOptions) error {
 		notify.NotifyFailure("nats", "NATS(Setup) failed to connect", err.Error())
 		return err
 	}
+	// Re-parse the routing filters at call time so filters set after package
+	// load (e.g. by callers that configure the proxy post-init) are honored.
+	// Idempotent with the init() parse: same function, same input at boot.
+	ceSql = parseRoutingFilters(config.Conf.Routing.Filters)
 
 	return wireConnection(nc, opts.PublishAsyncMaxPending)
 }
