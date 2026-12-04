@@ -2,6 +2,8 @@ package config
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -177,5 +179,73 @@ func TestConfigEnvPortOverride(t *testing.T) {
 	}
 	if cfg.Server.Port != 9090 {
 		t.Fatalf("expected Server.Port 9090 from env, got %d", cfg.Server.Port)
+	}
+}
+
+// TestMetricsEnabledDefault verifies metrics.enabled defaults to true when
+// absent from config and flags (the safe default that keeps the existing
+// ServiceMonitor green), mirroring the ShutdownTimeout default test.
+func TestMetricsEnabledDefault(t *testing.T) {
+	v := viper.New()
+	v.SetEnvPrefix("casa_5g")
+	v.AutomaticEnv()
+	v.BindPFlags(pflag.CommandLine)
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if !cfg.Metrics.Enabled {
+		t.Error("expected Metrics.Enabled to default to true")
+	}
+}
+
+// TestMetricsEnabledSafeDefaultOnOldConfig verifies a config file without a
+// metrics section still unmarshals with the safe default true when the pflag
+// flag set is bound (the production init() path).
+func TestMetricsEnabledSafeDefaultOnOldConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("server:\n  host: 0.0.0.0\n  port: 8080\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	v := viper.New()
+	v.SetConfigFile(path)
+	v.BindPFlags(pflag.CommandLine)
+	if err := v.ReadInConfig(); err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if !cfg.Metrics.Enabled {
+		t.Error("expected Metrics.Enabled to default to true on old config")
+	}
+}
+
+// TestMetricsEnabledExplicitFalse verifies an explicit false in the config file
+// flows through to the struct (a config that deliberately disables metrics).
+func TestMetricsEnabledExplicitFalse(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("metrics:\n  enabled: false\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	v := viper.New()
+	v.SetConfigFile(path)
+	if err := v.ReadInConfig(); err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if cfg.Metrics.Enabled {
+		t.Error("expected Metrics.Enabled to be false from config file")
 	}
 }
