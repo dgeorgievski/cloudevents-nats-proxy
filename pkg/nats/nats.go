@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"sync"
+	"time"
+
 	cesqlv2 "github.com/cloudevents/sdk-go/sql/v2"
 	cesqlparser "github.com/cloudevents/sdk-go/sql/v2/parser"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
@@ -12,9 +16,6 @@ import (
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/notify"
 	"github.com/nats-io/nats.go"
 	"github.com/rs/zerolog"
-	"os"
-	"sync"
-	"time"
 
 	"sync/atomic"
 )
