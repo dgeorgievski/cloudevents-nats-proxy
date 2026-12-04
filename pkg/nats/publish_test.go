@@ -115,11 +115,10 @@ func installPublishMock(t *testing.T, filters []config.FilterRule, pubErr error,
 	return mock
 }
 
-// callProcessEvent mirrors what ReceiveEvent does (inFlight.Add before the call)
-// so direct ProcessEvent invocations balance the WaitGroup.
+// callProcessEvent invokes ProcessEvent directly; the in-flight counter is
+// owned by ReceiveEvent, so direct calls need no manual Add.
 func callProcessEvent(t *testing.T, e cloudevents.Event) error {
 	t.Helper()
-	inFlight.Add(1)
 	return ProcessEvent(e)
 }
 
