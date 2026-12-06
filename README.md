@@ -36,3 +36,38 @@ server:
 Ensure the secret and configmap are created first.
 
 See [README](deployment/helm/nats-events-proxy/README.md)
+
+# Release
+
+Releases follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`) and are automated by the
+`release` GitHub Actions workflow once a tag is pushed.
+
+1. Bump the version. Never hand-edit version strings; `make version-set`
+   updates both `pkg/version/version.go` and the kustomize `newTag`, and
+   `make version-get` verifies the result:
+
+   ```shell
+   TAG=<X.Y.Z> make version-set
+   make version-get
+   ```
+
+2. Commit the bump as `chore(release): bump version to <X.Y.Z>`, open a PR,
+   make it pass `make pre-pr`, and merge to master.
+
+3. Create and push the git tag:
+
+   ```shell
+   make tag
+   ```
+
+4. The `release` workflow fires on the pushed `X.Y.Z` tag, validates it
+   against `pkg/version/version.go`, and automatically creates the GitHub
+   Release with generated notes (see the Releases page). It is idempotent:
+   re-running never duplicates a release.
+
+5. The Docker image is NOT published by the workflow. Publish it manually
+   when needed:
+
+   ```shell
+   make build-docker && make push-docker
+   ```
