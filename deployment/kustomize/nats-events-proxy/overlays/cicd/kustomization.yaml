@@ -3,7 +3,7 @@ kind: Kustomization
 namespace: app-health-5g
 images:
   - name: ghcr.io/dgeorgievski/cloudevents-nats-proxy
-    newTag: 1.17.1
+    newTag: 1.17.2
 
 resources:
 - ../../base
