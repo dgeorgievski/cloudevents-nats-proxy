@@ -73,3 +73,19 @@ version-set:
 tag:
 	git tag $(VERSION)
 	git push origin $(VERSION)
+
+.PHONY: pre-pr
+pre-pr:
+	@echo "=== 1. LINT ==="
+	@test -z "$$(gofmt -l -s .)" || (echo "gofmt failed:"; gofmt -l -s .; exit 1)
+	@test -z "$$(goimports -l .)" || (echo "goimports failed:"; goimports -l .; exit 1)
+	go vet ./...
+	staticcheck ./...
+	@echo "=== 2. TESTS & COVERAGE ==="
+	go test ./... -race -count=1 -coverprofile=cover.out -covermode=atomic && ./scripts/check-coverage.sh cover.out 70; \
+	status=$$?; rm -f cover.out; exit $$status
+	@echo "=== 3. GOVULNCHECK ==="
+	govulncheck ./...
+	@echo "=== 4. DOCKER BUILD ==="
+	docker build --build-arg REVISION="$$(git rev-parse HEAD)" -t local-pre-pr-check:ci .
+

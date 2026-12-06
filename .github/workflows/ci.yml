@@ -1,0 +1,110 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install lint tools
+        run: |
+          go install golang.org/x/tools/cmd/goimports@v0.53.0
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: gofmt
+        run: |
+          out="$(gofmt -l -s .)"
+          if [ -n "$out" ]; then echo "$out"; echo "run: make fmt"; exit 1; fi
+      - name: goimports
+        run: |
+          out="$(goimports -l .)"
+          if [ -n "$out" ]; then echo "$out"; exit 1; fi
+      - name: go vet
+        run: go vet ./...
+      - name: staticcheck
+        run: staticcheck ./...
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Test (unit + integration, race detector)
+        run: go test ./... -race -count=1 -coverprofile=cover.out -covermode=atomic
+      - name: Coverage gate (>=70%)
+        run: ./scripts/check-coverage.sh cover.out 70
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [linux, darwin]
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          REVISION="$(git rev-parse HEAD)"
+          CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-s -w -X github.com/dgeorgievski/cloudevents-nats-proxy/pkg/version.REVISION=$REVISION" \
+            -o "bin/nats-events-proxy-$GOOS-$GOARCH" .
+
+  govulncheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+      - name: Run govulncheck
+        run: |
+          "$(go env GOPATH)/bin/govulncheck" ./...
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [lint, test, build, govulncheck]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Build image (NO push)
+        run: |
+          VERSION="$(grep VERSION pkg/version/version.go | awk '{ print $4 }' | tr -d '"')"
+          REVISION="$(git rev-parse HEAD)"
+          docker build \
+            --build-arg REVISION="$REVISION" \
+            -t "cloudevents-nats-proxy:${VERSION}" .
+          docker image inspect "cloudevents-nats-proxy:${VERSION}" > /dev/null

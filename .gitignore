@@ -11,3 +11,5 @@ bin/
 metrics-5g
 !deployment/helm/metrics-5g
 
+# temp files
+*.out
