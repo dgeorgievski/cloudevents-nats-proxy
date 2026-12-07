@@ -20,7 +20,7 @@ routing:
       target: CE_TYPE
       cel: "left(type, 13) = 'casa.3bt.test'"
 
-    - name: casa.3bt.test
+    - name: axyom.core.test.smf.tmc
       target: CE_TYPE
       cel: "left(type, 23) = 'axyom.core.test.smf.tmc'"  
 
