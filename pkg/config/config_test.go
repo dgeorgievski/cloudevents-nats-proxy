@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -159,6 +160,39 @@ func TestConfigUnmarshalDevFile(t *testing.T) {
 	}
 	if c.ReplayPolicy != "instant" {
 		t.Errorf("expected ConsumersConfig[0].ReplayPolicy instant, got %q", c.ReplayPolicy)
+	}
+}
+
+// TestDevConfigFilterInvariants verifies the checked-in dev sample loads through
+// the same viper->Config path init() uses (fresh instance; init() is not
+// callable from a test) and pins the invariants issue #18 cares about:
+// unique filter names and targets without stray trailing slashes.
+func TestDevConfigFilterInvariants(t *testing.T) {
+	v := viper.New()
+	v.SetConfigFile(devConfigPath) // "../../etc/config-dev.yaml", already defined
+	if err := v.ReadInConfig(); err != nil {
+		t.Fatalf("failed to read dev config: %v", err)
+	}
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("failed to unmarshal dev config: %v", err)
+	}
+
+	seen := map[string]bool{}
+	for _, f := range cfg.Routing.Filters {
+		if f.Name == "" || f.Target == "" || f.Cel == "" {
+			t.Errorf("filter %+v has empty Name/Target/Cel", f)
+		}
+		if seen[f.Name] {
+			t.Errorf("duplicate routing filter name %q", f.Name)
+		}
+		seen[f.Name] = true
+		if strings.HasSuffix(f.Target, "/") {
+			t.Errorf("filter %q target %q has a stray trailing slash", f.Name, f.Target)
+		}
+		if _, err := cesqlparser.Parse(f.Cel); err != nil { // mirrors boot path parseRoutingFilters
+			t.Errorf("filter %q CEL %q failed to parse: %v", f.Name, f.Cel, err)
+		}
 	}
 }
 
