@@ -102,8 +102,9 @@ func TestReadmeDocumentsAllFlags(t *testing.T) {
 }
 
 // TestReadmeBannedContent pins content that must never reappear in README.md:
-// audit defects (T1–T6), invented endpoints that do not exist in the router,
-// and knobs the code does not read.
+// audit defects (T1–T4 and T6; T5 has no literal ban string and is covered
+// indirectly by the dead-key and endpoint checks below), invented endpoints
+// that do not exist in the router, and knobs the code does not read.
 func TestReadmeBannedContent(t *testing.T) {
 	readme := readRepoFile(t, "README.md")
 	for _, banned := range []string{
@@ -125,7 +126,7 @@ func TestReadmeBannedContent(t *testing.T) {
 	if strings.Contains(strings.ReplaceAll(readme, "/healthz", ""), "/health") {
 		t.Error("README.md must not document a bare /health endpoint (only /healthz exists)")
 	}
-	for _, dead := range []string{"frontEnd", "rplicas", "replicas"} {
+	for _, dead := range []string{"frontend", "rplicas", "replicas"} {
 		if strings.Contains(strings.ToLower(readme), dead) {
 			t.Errorf("README.md must not document dead/unbound key %q", dead)
 		}

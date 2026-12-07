@@ -29,8 +29,9 @@ Prerequisites:
   docker run -p 4222:4222 -p 8222:8222 nats:latest -js
   ```
 
-Create (or replace) a minimal `etc/config.yaml` whose filter and stream match
-the demo event used below:
+Create (or replace) a minimal `etc/config.yaml` — in this repo it is a tracked
+symlink to `etc/config-dev.yaml`, so replace it with a regular file — whose
+filter and stream match the demo event used below:
 
 ```yaml
 server:
@@ -206,9 +207,10 @@ builds `docker.io/dgeorgievski/cloudevents-nats-proxy:<version>` (uid 10001,
 listens on port 8080). Note that the baked-in `/app/etc/config.yaml` is a
 copy of the repository's dev template (`etc/config.yaml` is a symlink to
 `etc/config-dev.yaml`, which Docker resolves at build time) and points NATS
-at `localhost:4222` — a standalone container will retry forever against
-localhost unless you mount a real config or override settings with
-`CASA_5G_*` environment variables:
+at `localhost:4222` — a standalone container will retry against localhost
+with exponential backoff (default `nats.setup.maxRetries: 10`) and then exit
+with `Failed to set up NATS` unless you mount a real config or override
+settings with `CASA_5G_*` environment variables:
 
 ```shell
 docker run --rm -p 8080:8080 \
