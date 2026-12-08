@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a defect in cloudevents-nats-proxy
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug — please search existing issues first so we can focus on new defects.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the defect.
+    validations:
+      required: true
+  - type: textarea
+    id: repro-steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps someone else can follow to see the same behavior.
+      value: |
+        1. …
+        2. …
+        3. …
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log output
+      description: >-
+        Relevant zerolog proxy log lines and the GET /version response
+        (version + revision).
+      render: shell
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Proxy version (GET /version), Go version, NATS server version, OS.
+    validations:
+      required: true
