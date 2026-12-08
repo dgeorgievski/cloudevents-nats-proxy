@@ -2,7 +2,7 @@
 
 Location of manifests
 ```sh
-cd nats-events-proxy/deployment/kustomize
+cd deployment/kustomize/nats-events-proxy
 ```
 
 ## ci-cd cluster
@@ -18,3 +18,5 @@ Deploy
 kubectl apply -k overlays/cicd/
 
 ```
+
+For the full deployment flow — how the config Secret is provisioned, probes, and verification — see the [repository README](../../../README.md#kubernetes).
