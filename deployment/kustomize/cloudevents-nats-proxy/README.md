@@ -8,7 +8,7 @@ cd deployment/kustomize/cloudevents-nats-proxy
 ## dev (kind) cluster
 
 Apply the NATS dev overlay first
-(`kubectl apply -k ../../nats/overlays/dev/`), then expose
+(`kubectl apply -k ../nats/overlays/dev/`), then expose
 `cloudevents-nats-proxy.local` via `/etc/hosts` or port-forward.
 
 Verify
