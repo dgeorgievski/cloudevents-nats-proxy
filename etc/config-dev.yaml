@@ -6,52 +6,17 @@ server:
   # info | debug | warn | error | fatal | panic | disabled | trace
   logLevel: debug 
 
-routing:
-  filters:
-    - name: healthcat.tekton
-      target: CE_TYPE
-      cel: "left(type, 16) = 'healthcat.tekton'"
-
-    - name: healthcat.argocd
-      target: CE_TYPE
-      cel: "left(type, 16) = 'healthcat.argocd'"
-
-    - name: casa.3bt.test
-      target: CE_TYPE
-      cel: "left(type, 13) = 'casa.3bt.test'"
-
-    - name: axyom.core.test.smf.tmc
-      target: CE_TYPE
-      cel: "left(type, 23) = 'axyom.core.test.smf.tmc'"  
-  
-  ## TODO recursive tree routes rules
-  # paths:
-  #   - name: healthcat
-  #     paths:
-  #       - name: tekton
-  #         target: CE_TYPE
-  #         cel: "type.startsWith('healthcat.tekton')"
-  #       - name: argocd:  
-  #         target: CE_TYPE
-  #   - name: casa
-  #     paths:
-  #       - name: 3bt
-  #         paths:
-  #           - name: test
-  #             target: CE_TYPE
-
 nats:
   url: localhost
   port: 4222
-  stream: TEKTON
   clientDefaultName: nats-events-proxy # in case HOSTNAME ENV var is not set
   dumpEvents: 
     printReqFields: true # print type and source fields only
   streamsConfig:
-    - name: TEKTON
-      description: "Tekton events stream"
+    - name: EVENTS
+      description: "CNE events stream"
       subjects:
-        - "TEKTON.>"
+        - "io.cne.>"
       retention: limits
       discard: old   
       maxConsumers: -1 # unlimited
@@ -61,47 +26,19 @@ nats:
       maxMsgsPerSubject: -1    
       maxMsgSize: -1
       storage: memory
-      replicas: 3
       noAck: false
       duplicates: 1h
-      placement:
-        tags: 
-          - tekton:5g-core
       denyDelete: false
       denyPurge: false
       allowRollup: false
       allowDirect: true 
 
-    # - name: TEKTONK8S
-    #   description: "Tekton k8s custom status events stream"
-    #   subjects:
-    #     - "TEKTONK8S.>"
-    #   retention: limits
-    #   discard: old   
-    #   maxConsumers: -1 # unlimited
-    #   maxMsgs: 100
-    #   maxBytes: -1
-    #   maxAge: 12h               
-    #   maxMsgsPerSubject: -1    
-    #   maxMsgSize: -1
-    #   storage: memory
-    #   replicas: 3
-    #   noAck: false
-    #   duplicates: 1h
-    #   placement:
-    #     tags: tekton:5g-core
-    #   denyDelete: false
-    #   denyPurge: false
-    #   allowRollup: false
-    #   allowDirect: true 
-
   consumersConfig:
     - name: EVENTS
-      stream: TEKTON
-      description: "Tekton CI/CD CloudEvents filter"
-      filterSubject: "TEKTON.dev.tekton.event.*.*.v1"
-      deliverSubject:  events.TEKTON
-      deliverGroup: 5g-core   
+      stream: EVENTS
+      description: "CNE events filter"
+      filterSubject: "io.cne.>"
+      deliverSubject:  events.cne
       deliverPolicy: all
       ackPolicy: explicit
       ackWait: 5s
@@ -111,29 +48,7 @@ nats:
       maxDeliver: 10
       maxAckPending: 100
       sampleFrequency: "100" # percentage
-    
-    # - name: EVENTS
-    #   stream: TEKTONK8S
-    #   description: "Tekton CI/CD CloudEvents filter"
-    #   filterSubject: "TEKTON.dev.tekton.event.*.*.v1"
-    #   deliverSubject:  events.TEKTON
-    #   deliverGroup: 5g-core   
-    #   deliverPolicy: all
-    #   ackPolicy: explicit
-    #   ackWait: 5s
-    #   replayPolicy: instant
-    #   heartbeat: 300s
-    #   flowControl: true
-    #   maxDeliver: 10
-    #   maxAckPending: 100
-    #   sampleFrequency: "100" # percentage
-
-
-frontEnd:
-  timeZone: "EST"
 
 notify:
   appName: nats-events-proxy
   errUrl: http://localhost:7080/api/v1/errnotify
-  # errUrl: https://healthcat-events.apps.ci-cd.casa.dev/api/v1/errnotify
-  # errURL: http://healthcat-events/api/v1/errnotify
