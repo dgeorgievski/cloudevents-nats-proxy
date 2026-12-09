@@ -54,7 +54,7 @@ under subject `com.example.demo`.
 | `make tidy` | regenerate `go.sum` (`rm -f go.sum; go mod tidy`) |
 | `make pre-pr` | the four local CI gates (next section) |
 | `make version-get` / `TAG=<X.Y.Z> make version-set` | read/set SemVer in `pkg/version/version.go` + kustomize `newTag`; never hand-edit version strings |
-| `make build-docker` / `make push-docker` | build/push `docker.io/dgeorgievski/cloudevents-nats-proxy:<version>` |
+| `make build-docker` / `make push-docker` | build/push `ghcr.io/dgeorgievski/cloudevents-nats-proxy:<version>` |
 | `make tag` | tag + push `$(VERSION)` (triggers the release workflow) |
 
 ## Before you open a PR — `make pre-pr`

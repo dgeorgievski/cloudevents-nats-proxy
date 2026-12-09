@@ -5,7 +5,7 @@
 TAG?=latest
 NAME:=nats-events-proxy
 MODULE:=github.com/dgeorgievski/cloudevents-nats-proxy
-DOCKER_REPOSITORY:=docker.io/dgeorgievski
+DOCKER_REPOSITORY:=ghcr.io/dgeorgievski
 IMAGE_NAME:=cloudevents-nats-proxy
 DOCKER_IMAGE_NAME:=$(DOCKER_REPOSITORY)/$(IMAGE_NAME)
 GIT_COMMIT:=$(shell git describe --dirty --always)

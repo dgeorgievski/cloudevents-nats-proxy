@@ -203,7 +203,7 @@ Two caveats worth internalizing:
 make build-docker
 ```
 
-builds `docker.io/dgeorgievski/cloudevents-nats-proxy:<version>` (uid 10001,
+builds `ghcr.io/dgeorgievski/cloudevents-nats-proxy:<version>` (uid 10001,
 listens on port 8080). Note that the baked-in `/app/etc/config.yaml` is a
 copy of the repository's dev template (`etc/config.yaml` is a symlink to
 `etc/config-dev.yaml`, which Docker resolves at build time) and points NATS
@@ -216,7 +216,7 @@ settings with `CASA_5G_*` environment variables:
 docker run --rm -p 8080:8080 \
   -e CASA_5G_NATS_URL=nats.my-company.internal \
   -v "$PWD/etc/config.yaml:/app/etc/config.yaml:ro" \
-  docker.io/dgeorgievski/cloudevents-nats-proxy:<version>
+  ghcr.io/dgeorgievski/cloudevents-nats-proxy:<version>
 ```
 
 ### Kubernetes
