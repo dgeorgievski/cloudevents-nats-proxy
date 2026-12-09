@@ -1,0 +1,17 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: nginx-nats-proxy
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: nginx-nats-proxy.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: nginx-nats-proxy
+                port:
+                  number: 80
