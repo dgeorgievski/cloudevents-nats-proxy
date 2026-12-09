@@ -7,9 +7,5 @@ bin/
 *-secret.yaml
 *-secret.json
 
-# ignore locally produced binary, but not the helm chart dir
-metrics-5g
-!deployment/helm/metrics-5g
-
 # temp files
 *.out
