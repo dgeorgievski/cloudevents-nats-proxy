@@ -98,13 +98,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [lint, test, build, govulncheck]
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Build image (NO push)
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build image
         run: |
           VERSION="$(grep VERSION pkg/version/version.go | awk '{ print $4 }' | tr -d '"')"
           REVISION="$(git rev-parse HEAD)"
+          IMAGE="ghcr.io/dgeorgievski/cloudevents-nats-proxy:${VERSION}"
           docker build \
             --build-arg REVISION="$REVISION" \
-            -t "cloudevents-nats-proxy:${VERSION}" .
-          docker image inspect "cloudevents-nats-proxy:${VERSION}" > /dev/null
+            -t "$IMAGE" .
+          docker image inspect "$IMAGE" > /dev/null
+      - name: Push image
+        if: github.event_name == 'push'
+        run: |
+          VERSION="$(grep VERSION pkg/version/version.go | awk '{ print $4 }' | tr -d '"')"
+          docker push "ghcr.io/dgeorgievski/cloudevents-nats-proxy:${VERSION}"
