@@ -1,4 +1,4 @@
 package version
 
-var VERSION = "1.20.1"
+var VERSION = "2.0.0"
 var REVISION = "unknown"
