@@ -1,115 +1,72 @@
 package nats
 
 import (
-	"sync/atomic"
 	"testing"
-	"time"
-
-	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
 )
 
-// TestParseRoutingFiltersSkipsBadCEL verifies a filter whose CEL fails to parse
-// is skipped (notification surfaced, others kept) rather than aborting boot.
-func TestParseRoutingFiltersSkipsBadCEL(t *testing.T) {
-	postsBefore := atomic.LoadInt32(&notifyPosts)
-	filters := []config.FilterRule{
-		{Name: "good-1", Target: "CE_TYPE", Cel: "type = 'healthcat.tekton'"},
-		{Name: "bad", Target: "CE_TYPE", Cel: "this is not valid cel at all ((("},
-		{Name: "good-2", Target: "CE_TYPE", Cel: "type = 'healthcat.argocd'"},
+// TestSubjectEqualsType verifies the core CNE routing contract: after
+// ProcessEvent, the NATS publish subject equals event.Type() exactly — no
+// prefix, no transformation, no filter evaluation.
+func TestSubjectEqualsType(t *testing.T) {
+	eventTypes := []string{
+		"io.cne.k8s.deployment-state.v1",
+		"io.cne.testing.result.v1",
+		"io.cne.notify.created.v1",
+		"com.vendor.sensor.reading.v1",
+		"com.acme.a.b.c.v2",
 	}
 
-	parsed := parseRoutingFilters(filters)
-	if len(parsed) != 2 {
-		t.Fatalf("expected 2 parsed filters (bad skipped), got %d", len(parsed))
-	}
-	if parsed[0].name != "good-1" || parsed[1].name != "good-2" {
-		t.Errorf("unexpected survivors: %+v", parsed)
+	mock := installPublishMock(t, nil, nil)
+
+	for _, eventType := range eventTypes {
+		if err := callProcessEvent(t, newEvent(eventType, "src")); err != nil {
+			t.Fatalf("ProcessEvent(%q) returned error: %v", eventType, err)
+		}
 	}
 
-	if !waitFor(t, 3*time.Second, func() bool {
-		return atomic.LoadInt32(&notifyPosts) > postsBefore
-	}) {
-		t.Fatal("expected a failure notification for the unparsable filter")
+	subjects := mock.subjects()
+	if len(subjects) != len(eventTypes) {
+		t.Fatalf("expected %d publishes (one per event), got %d: %v", len(eventTypes), len(subjects), subjects)
+	}
+	for i, eventType := range eventTypes {
+		if subjects[i] != eventType {
+			t.Errorf("publish %d: subject %q, want %q", i, subjects[i], eventType)
+		}
 	}
 }
 
-// TestParseRoutingFiltersValid verifies every valid filter parses, in order,
-// and carries its name/target through to the parsed entry.
-func TestParseRoutingFiltersValid(t *testing.T) {
-	filters := []config.FilterRule{
-		{Name: "tekton", Target: "CE_TYPE", Cel: "type = 'healthcat.tekton'"},
-		{Name: "argocd", Target: "subject.argocd", Cel: "type = 'healthcat.argocd'"},
+// TestNoSilentDrop pins that ProcessEvent has no "unmatched" path: every
+// event — including types the legacy CEL filters would have silently dropped
+// — is published exactly once to its own type. Type-grammar validation lives
+// upstream in the HTTP layer; the publish path never drops.
+func TestNoSilentDrop(t *testing.T) {
+	eventTypes := []string{
+		"io.cne.k8s.deployment-state.v1",
+		"io.cne.testing.result.v1",
+		"com.vendor.sensor.reading.v1",
+		// Non-conforming / legacy-style types: the publish path still
+		// forwards them; validation is the HTTP layer's job.
+		"foo",
+		"healthcat.tekton",
+		"legacy.three.token",
 	}
 
-	parsed := parseRoutingFilters(filters)
-	if len(parsed) != 2 {
-		t.Fatalf("expected 2 parsed filters, got %d", len(parsed))
-	}
-	if parsed[0].name != "tekton" || parsed[0].target != "CE_TYPE" {
-		t.Errorf("parsed[0] = %+v, want name tekton target CE_TYPE", parsed[0])
-	}
-	if parsed[1].name != "argocd" || parsed[1].target != "subject.argocd" {
-		t.Errorf("parsed[1] = %+v, want name argocd target subject.argocd", parsed[1])
-	}
-}
+	mock := installPublishMock(t, nil, nil)
 
-// TestCELMultipleMatches verifies several rules can match the same event and
-// are all kept (count, not just 1 vs 0).
-func TestCELMultipleMatches(t *testing.T) {
-	filters := []config.FilterRule{
-		{Name: "a", Target: "a.example", Cel: "type = 'healthcat.tekton'"},
-		{Name: "b", Target: "b.example", Cel: "type = 'healthcat.tekton'"},
-		{Name: "c", Target: "c.example", Cel: "type = 'healthcat.argocd'"},
+	for _, eventType := range eventTypes {
+		if err := callProcessEvent(t, newEvent(eventType, "src")); err != nil {
+			t.Fatalf("ProcessEvent(%q) returned error: %v", eventType, err)
+		}
 	}
 
-	parsed := parseRoutingFilters(filters)
-	if got := evalCount(parsed, newEvent("healthcat.tekton", "src")); got != 2 {
-		t.Fatalf("expected 2 matching rules, got %d", got)
+	subjects := mock.subjects()
+	if len(subjects) != len(eventTypes) {
+		t.Fatalf("expected exactly one publish per event (%d), got %d: %v",
+			len(eventTypes), len(subjects), subjects)
 	}
-}
-
-// TestCELNonBoolResult pins that Evaluate can return a non-bool (here a string)
-// — the case ProcessEvent's default: arm handles by publishing nothing.
-func TestCELNonBoolResult(t *testing.T) {
-	filters := []config.FilterRule{
-		{Name: "left", Target: "CE_TYPE", Cel: "left(type, 16)"},
-	}
-
-	parsed := parseRoutingFilters(filters)
-	if len(parsed) != 1 {
-		t.Fatalf("expected 1 parsed filter, got %d", len(parsed))
-	}
-	res, err := parsed[0].exp.Evaluate(newEvent("healthcat.tekton", "src"))
-	if err != nil {
-		t.Fatalf("Evaluate returned error: %v", err)
-	}
-	if _, ok := res.(string); !ok {
-		t.Fatalf("expected string result from left(), got %T (%v)", res, res)
-	}
-}
-
-// TestRoutingCETypeSlashQuirk pins the current (quirky) routing behavior: a
-// filter whose target is "CE_TYPE/" does NOT resolve to the event type, because
-// ProcessEvent compares ce.target == "CE_TYPE" exactly. Such events would
-// publish to the literal subject "CE_TYPE/". Do not "fix" this here — surface
-// it to the maintainer instead.
-func TestRoutingCETypeSlashQuirk(t *testing.T) {
-	filters := []config.FilterRule{
-		{Name: "quirky", Target: "CE_TYPE/", Cel: "type = 'healthcat.tekton'"},
-	}
-
-	parsed := parseRoutingFilters(filters)
-	if len(parsed) != 1 {
-		t.Fatalf("expected 1 parsed filter, got %d", len(parsed))
-	}
-	if parsed[0].target == "CE_TYPE" {
-		t.Fatal("test is meaningless: target was normalized away from CE_TYPE/")
-	}
-	res, err := parsed[0].exp.Evaluate(newEvent("healthcat.tekton", "src"))
-	if err != nil {
-		t.Fatalf("Evaluate returned error: %v", err)
-	}
-	if res != true {
-		t.Fatalf("expected matching filter to evaluate true, got %v", res)
+	for i, eventType := range eventTypes {
+		if subjects[i] != eventType {
+			t.Errorf("publish %d: subject %q, want %q", i, subjects[i], eventType)
+		}
 	}
 }

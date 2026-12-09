@@ -3,33 +3,34 @@ package nats
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	cesqlv2 "github.com/cloudevents/sdk-go/sql/v2"
-	cesqlparser "github.com/cloudevents/sdk-go/sql/v2/parser"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/logger"
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/notify"
 	"github.com/nats-io/nats.go"
 	"github.com/rs/zerolog"
-
-	"sync/atomic"
 )
+
+// ErrNatsPublish marks the errors ProcessEvent returns when an event could not
+// be published to NATS: the connection or the JetStream context is
+// unavailable, or the publish (or its ack) failed. The HTTP layer maps these
+// to 500 nats_publish_failed; any other ProcessEvent error is an internal
+// failure (500 internal_error).
+var ErrNatsPublish = errors.New("NATS publish failed")
 
 // jsPublisher is the minimal slice of nats.JetStreamContext the publish path
 // needs. Tests inject a mock implementing just this method.
 type jsPublisher interface {
 	PublishAsync(subj string, data []byte, opts ...nats.PubOpt) (nats.PubAckFuture, error)
-}
-
-type ceSqlParsed struct {
-	name   string
-	target string
-	exp    cesqlv2.Expression
 }
 
 var (
@@ -44,8 +45,6 @@ var (
 			Logger()
 
 	inFlight sync.WaitGroup
-
-	ceSql []ceSqlParsed
 )
 
 // jetStreamEnc returns the current JetStream context and whether it is
@@ -77,8 +76,8 @@ func jetStreamFull() (nats.JetStreamContext, bool) {
 // Hand over the event to ProcessEvent and return. The counter is incremented
 // before spawning so Shutdown can wait for this goroutine to finish; the
 // matching decrement lives in the spawned goroutine, not in ProcessEvent —
-// ProcessEvent is also called directly (e.g. by the CloudEvents SDK in the
-// HTTP handler), where a blind decrement would drive the counter negative.
+// ProcessEvent is also called directly (e.g. by the HTTP handler), where a
+// blind decrement would drive the counter negative.
 func ReceiveEvent(event cloudevents.Event) {
 	// Increment before spawning so Shutdown can wait for this goroutine to finish.
 	inFlight.Add(1)
@@ -88,24 +87,33 @@ func ReceiveEvent(event cloudevents.Event) {
 	}()
 }
 
-// Process and push event into NATS strean. Called both directly (CloudEvents
-// SDK, synchronously in the HTTP handler) and from ReceiveEvent's spawned
-// goroutine; the in-flight counter is owned by ReceiveEvent, never here.
+// ProcessEvent publishes the event to the NATS subject named by its type: the
+// CNE routing contract is deterministic — subject = event.Type(), with no
+// filter evaluation and no drop path. Every accepted event is published
+// exactly once or an error is returned; NATS-side failures are wrapped with
+// ErrNatsPublish so the HTTP layer can tell them from internal ones. Called
+// both directly (the HTTP handler, synchronously per request) and from
+// ReceiveEvent's spawned goroutine; the in-flight counter is owned by
+// ReceiveEvent, never here.
 func ProcessEvent(event cloudevents.Event) error {
 	if config.Conf.Nats.DumpEvents != nil && config.Conf.Nats.DumpEvents.PrintReqFields {
 		DumpEvent(event)
 		return nil
 	}
 
+	// The event type IS the NATS subject — no prefix, no transformation,
+	// no filter evaluation.
+	subject := event.Type()
+
 	if !isNatsConnected.Load() {
-		err := fmt.Errorf("NATS not connected")
+		err := fmt.Errorf("%w: NATS not connected", ErrNatsPublish)
 		log.
 			Error().
 			Err(err).
 			Str("id", event.ID()).
 			Str("source", event.Source()).
-			Str("type", event.Type()).
-			Msg("ProcessEvent - NATS not connected, event dropped")
+			Str("type", subject).
+			Msg("ProcessEvent - NATS not connected, event not published")
 		notify.NotifyFailure("nats", "ProcessEvent - NATS not connected", err.Error())
 		return err
 	}
@@ -115,196 +123,93 @@ func ProcessEvent(event cloudevents.Event) error {
 	// without synchronization.
 	jsCtx, ok := jetStreamEnc()
 	if !ok {
-		err := fmt.Errorf("NATS JetStream not available")
+		err := fmt.Errorf("%w: JetStream not available", ErrNatsPublish)
 		log.
 			Error().
 			Err(err).
 			Str("id", event.ID()).
 			Str("source", event.Source()).
-			Str("type", event.Type()).
-			Msg("ProcessEvent - JetStream not available, event dropped")
+			Str("type", subject).
+			Msg("ProcessEvent - JetStream not available, event not published")
 		notify.NotifyFailure("nats", "ProcessEvent - JetStream not available", err.Error())
 		return err
 	}
 
-	eventType := event.Type()
 	log.
 		Debug().
-		Str("event", eventType).
+		Str("event", subject).
 		Msg("ProcessEvent")
 
-	var subject string
-	for _, ce := range ceSql {
-		res, err := ce.exp.Evaluate(event)
-		if err != nil {
-			log.
-				Err(err).
-				Str("id", event.ID()).
-				Str("name", ce.name).
-				Str("target", ce.target).
-				Msg("eval cel")
+	encEvent, err := json.Marshal(event)
+	if err != nil {
+		err = fmt.Errorf("encode event %q: %w", subject, err)
+		log.
+			Error().
+			Err(err).
+			Str("subject", subject).
+			Msg("ProcessEvent")
+		notify.NotifyFailure("nats", "Process event json marshal error", err.Error())
+		return err
+	}
 
-			notify.NotifyFailure("nats", "Process event exp eval error", err.Error())
-			continue
-		}
+	ack, err := jsCtx.PublishAsync(subject, encEvent)
+	if err != nil {
+		err = fmt.Errorf("%w: %w", ErrNatsPublish, err)
+		log.
+			Error().
+			Err(err).
+			Str("subject", subject).
+			Msg("ProcessEvent async publish")
+		notify.NotifyFailure("nats", "Process event publish error", err.Error())
+		return err
+	}
 
-		// publish event if it evaluates correctly.
-		switch t := res.(type) {
-		case bool:
-			// process next rule if eval fails
-			if !res.(bool) {
-				continue
-			}
+	select {
+	case ok := <-ack.Ok():
+		log.
+			Debug().
+			Str("id", event.ID()).
+			Str("source", event.Source()).
+			Str("type", subject).
+			Str("stream", ok.Stream).
+			Bool("dup", ok.Duplicate).
+			Str("reply", ack.Msg().Reply).
+			Msg("event pub")
 
-			if ce.target == "CE_TYPE" {
-				subject = eventType
-			} else {
-				subject = ce.target
-			}
-
-			encEvent, err := json.Marshal(event)
-			if err != nil {
-				log.
-					Err(err).
-					Str("eventType", eventType).
-					Msg("ProcessEvent")
-				notify.NotifyFailure("nats", "Process event json marshal error", err.Error())
-				return err
-			}
-
-			// ack, err := js.Publish(subject, encEvent)
-			ack, err := jsCtx.PublishAsync(subject, encEvent)
-			if err != nil {
-				log.
-					Err(err).
-					Str("eventType", eventType).
-					Msg("ProcessEvent async publish")
-				notify.NotifyFailure("nats", "Process event publish error", err.Error())
-				return err
-			}
-
-			select {
-			case ok := <-ack.Ok():
-				log.
-					Debug().
-					Str("id", event.ID()).
-					Str("source", event.Source()).
-					Str("type", eventType).
-					Str("stream", ok.Stream).
-					Bool("dup", ok.Duplicate).
-					Str("reply", ack.Msg().Reply).
-					Msg("event pub")
-
-			case ko := <-ack.Err():
-				log.
-					Err(ko).
-					Str("id", event.ID()).
-					Str("source", event.Source()).
-					Str("type", eventType).
-					Str("reply", ack.Msg().Reply).
-					Msg("event pub")
-				notify.NotifyFailure("nats", "Process event ack error", ko.Error())
-			}
-
-		default:
-			log.
-				Debug().
-				Str("id", event.ID()).
-				Str("source", event.Source()).
-				Str("type", eventType).
-				Str("res", fmt.Sprintf("sql_type: %t | res: %v", t, res)).
-				Msg("Unknown rule")
-		}
+	case ko := <-ack.Err():
+		log.
+			Error().
+			Err(ko).
+			Str("id", event.ID()).
+			Str("source", event.Source()).
+			Str("type", subject).
+			Str("reply", ack.Msg().Reply).
+			Msg("event pub")
+		notify.NotifyFailure("nats", "Process event ack error", ko.Error())
+		return fmt.Errorf("%w: %w", ErrNatsPublish, ko)
 	}
 
 	return nil
 }
 
-// Used in testing. Dump the existing event
+// DumpEvent logs the event's routing fields when nats.dumpEvents.printReqFields
+// is enabled. ProcessEvent short-circuits to DumpEvent in that mode (a
+// testing/debug aid), so the event is logged instead of published. The
+// logged subject is the event type, mirroring the publish path.
 func DumpEvent(event cloudevents.Event) error {
-	eventType := event.Type()
-	log.
-		Debug().
-		Str("event", eventType).
-		Msg("ProcessEvent")
-
-	var subject string
-	for _, ce := range ceSql {
-		res, err := ce.exp.Evaluate(event)
-		if err != nil {
-			log.
-				Err(err).
-				Str("name", ce.name).
-				Str("target", ce.target).
-				Msg("eval cel")
-			continue
-		}
-
-		switch t := res.(type) {
-		case bool:
-			// process next rule if eval fails
-			if !res.(bool) {
-				continue
-			}
-
-			if ce.target == "CE_TYPE" {
-				subject = eventType
-			} else {
-				subject = ce.target
-			}
-
-			if config.Conf.Nats.DumpEvents != nil &&
-				config.Conf.Nats.DumpEvents.PrintReqFields {
-				log.Debug().
-					Str("type", eventType).
-					Str("source", event.Source()).
-					Str("subject", subject).
-					Msg("CloudEvent")
-			}
-
-		default:
-			log.
-				Debug().
-				Str("res", fmt.Sprintf("type: %t | res: %v", t, res)).
-				Msg("Unknown rule")
-		}
+	if config.Conf.Nats.DumpEvents != nil && config.Conf.Nats.DumpEvents.PrintReqFields {
+		log.Debug().
+			Str("type", event.Type()).
+			Str("source", event.Source()).
+			Str("subject", event.Type()).
+			Msg("CloudEvent")
 	}
 
 	return nil
-}
-
-// parseRoutingFilters parses each routing filter's CEL expression once at
-// package load so evaluation is fast. Filters whose CEL fails to parse are
-// logged, surfaced via notify.NotifyFailure and skipped, exactly as the boot
-// path did before the extraction.
-func parseRoutingFilters(filters []config.FilterRule) []ceSqlParsed {
-	parsed := make([]ceSqlParsed, 0, len(filters))
-	for _, e := range filters {
-		expression, err := cesqlparser.Parse(e.Cel)
-		if err != nil {
-			log.
-				Err(err).
-				Str("cel", e.Cel).
-				Msg("nats init")
-			notify.NotifyFailure("nats", "NATS(init) routing filters parse error", err.Error())
-			continue
-		}
-		parsed = append(parsed, ceSqlParsed{
-			name:   e.Name,
-			target: e.Target,
-			exp:    expression,
-		})
-	}
-	return parsed
 }
 
 func init() {
-	// parse CE filters to make evaluation fast
-	ceSql = parseRoutingFilters(config.Conf.Routing.Filters)
-
-	natsAddress := fmt.Sprintf("%s:%d",
-		config.Conf.Nats.Url,
-		config.Conf.Nats.Port)
+	natsAddress := net.JoinHostPort(config.Conf.Nats.Url, strconv.Itoa(config.Conf.Nats.Port))
 
 	log.
 		Info().
