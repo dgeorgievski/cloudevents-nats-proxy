@@ -3,7 +3,7 @@ kind: Kustomization
 namespace: app-health-5g
 
 commonLabels:
-  app: nats-events-proxy
+  app: cloudevents-nats-proxy
   app.kubernetes.io/part-of: app-health-5g
   app.kubernetes.io/managed-by: kustomize
 

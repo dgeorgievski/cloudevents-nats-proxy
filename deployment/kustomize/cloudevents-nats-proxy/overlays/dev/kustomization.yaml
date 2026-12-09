@@ -7,11 +7,10 @@ images:
 
 resources:
 - ../../base
-- service-monitor.yaml
-- route.yaml
+- ingress.yaml
 
 secretGenerator:
-  - name: nats-events-proxy-config
+  - name: cloudevents-nats-proxy-config
     type: Opaque
     files:
       - config/config.yaml
@@ -20,4 +19,4 @@ patches:
 - path: patch.yaml
   target:
     kind: Deployment
-    name: nats-events-proxy
+    name: cloudevents-nats-proxy

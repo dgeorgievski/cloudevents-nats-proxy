@@ -153,7 +153,7 @@ func TestReadmeBannedContent(t *testing.T) {
 // manifest rather than hardcoded, so renaming the secret forces a coordinated
 // README update: the exact drift class issue #17 reconciled.
 func TestReadmeSecretFlowMatchesManifests(t *testing.T) {
-	const overlayDir = "deployment/kustomize/nats-events-proxy/overlays/cicd"
+	const overlayDir = "deployment/kustomize/cloudevents-nats-proxy/overlays/dev"
 
 	// The overlay's secretGenerator is the single secret source.
 	var kustomization struct {
@@ -177,7 +177,7 @@ func TestReadmeSecretFlowMatchesManifests(t *testing.T) {
 	}
 
 	// Every generated file must exist relative to the overlay dir; the README
-	// pins the "checked-in overlays/cicd/config/config.yaml" claim.
+	// pins the "checked-in overlays/dev/config/config.yaml" claim.
 	for _, f := range sg.Files {
 		if _, err := os.Stat(overlayDir + "/" + f); err != nil {
 			t.Errorf("secretGenerator file %q is missing: %v", f, err)
@@ -206,7 +206,7 @@ func TestReadmeSecretFlowMatchesManifests(t *testing.T) {
 			} `yaml:"template"`
 		} `yaml:"spec"`
 	}
-	deployPath := "deployment/kustomize/nats-events-proxy/base/deployment.yaml"
+	deployPath := "deployment/kustomize/cloudevents-nats-proxy/base/deployment.yaml"
 	if err := yaml.Unmarshal([]byte(readRepoFile(t, deployPath)), &deploy); err != nil {
 		t.Fatalf("parse %s: %v", deployPath, err)
 	}
@@ -274,7 +274,7 @@ func TestReadmeRequiredContent(t *testing.T) {
 		"/metrics",
 		"/api/v1/event",
 		"kubectl apply -k",
-		"overlays/cicd",
+		"overlays/dev",
 		"1 MiB",
 	} {
 		if !strings.Contains(readme, required) {
