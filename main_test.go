@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -60,5 +62,34 @@ func TestGracefulShutdownDrainErrorStillExitsZero(t *testing.T) {
 
 	if err := gracefulShutdown(sigCh, ts.Config, 5*time.Second, drain); err != nil {
 		t.Fatalf("gracefulShutdown must return nil even when drain fails, got: %v", err)
+	}
+}
+
+// TestIndexWelcomeMessage pins the CNE framing of the index handler: the
+// welcome message must name CloudEvents and must not carry the legacy
+// TektonEvents reference removed by issue #39.
+func TestIndexWelcomeMessage(t *testing.T) {
+	r := newRouter()
+	ts := httptest.NewServer(r)
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read / body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /: got HTTP %d, want 200", resp.StatusCode)
+	}
+	if strings.Contains(strings.ToLower(string(body)), "tekton") {
+		t.Errorf("welcome message must not reference TektonEvents: %s", body)
+	}
+	if !strings.Contains(string(body), "CloudEvents") {
+		t.Errorf("welcome message should name CloudEvents: %s", body)
 	}
 }

@@ -30,7 +30,7 @@ var log zerolog.Logger = logger.
 	Logger()
 
 func index(c *gin.Context) {
-	c.JSON(http.StatusOK, "Welcome to NATS Proxy for TektonEvents")
+	c.JSON(http.StatusOK, "Welcome to the CloudEvents to NATS proxy")
 }
 
 func healthz(c *gin.Context) {
