@@ -30,7 +30,7 @@ routing:
       cel: "type = 'axyom.core.test.smf.tm.cron.v1'"
 
 nats:
-  url: nats-blue.app-health-5g.svc.cluster.local
+  url: nats.cloudevents-nats-proxy-dev.svc.cluster.local
   port: 4222
   stream: TEKTON
   clientDefaultName: nats-events-proxy # in case HOSTNAME ENV var is not set
@@ -50,12 +50,9 @@ nats:
     maxMsgsPerSubject: -1    
     maxMsgSize: -1
     storage: memory
-    replicas: 3
+    replicas: 1
     noAck: false
     duplicates: 1h
-    placement:
-      tags: 
-        - tekton:5g-core
     denyDelete: false
     denyPurge: false
     allowRollup: false

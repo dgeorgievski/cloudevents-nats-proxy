@@ -1,0 +1,60 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nats
+  labels:
+    app.kubernetes.io/name: nats
+    app.kubernetes.io/instance: nats
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nats
+      app.kubernetes.io/instance: nats
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nats
+        app.kubernetes.io/instance: nats
+    spec:
+      containers:
+      - name: nats
+        image: nats:2.15.3-alpine
+        imagePullPolicy: IfNotPresent
+        # The nats image entrypoint is /nats-server; pass flags via args (no command override).
+        args:
+        - "-js"
+        - "--store_dir=/data/jetstream"
+        ports:
+        - name: client
+          containerPort: 4222
+          protocol: TCP
+        readinessProbe:
+          tcpSocket:
+            port: client
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 3
+          failureThreshold: 3
+        livenessProbe:
+          tcpSocket:
+            port: client
+          initialDelaySeconds: 10
+          periodSeconds: 20
+          timeoutSeconds: 3
+          failureThreshold: 3
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        volumeMounts:
+        - name: jetstream
+          mountPath: /data/jetstream
+      volumes:
+      - name: jetstream
+        emptyDir: {}
