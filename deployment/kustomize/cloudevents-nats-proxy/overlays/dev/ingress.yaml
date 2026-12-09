@@ -1,0 +1,17 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: cloudevents-nats-proxy
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: cloudevents-nats-proxy.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: cloudevents-nats-proxy
+                port:
+                  number: 80

@@ -42,7 +42,7 @@ data:
 
   default.conf: |
     upstream backend { 
-      server nats-events-proxy; 
+      server cloudevents-nats-proxy; 
     }
 
     server {

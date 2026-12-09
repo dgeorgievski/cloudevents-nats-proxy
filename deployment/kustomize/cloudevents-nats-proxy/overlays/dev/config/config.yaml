@@ -33,7 +33,7 @@ nats:
   url: nats.cloudevents-nats-proxy-dev.svc.cluster.local
   port: 4222
   stream: TEKTON
-  clientDefaultName: nats-events-proxy # in case HOSTNAME ENV var is not set
+  clientDefaultName: cloudevents-nats-proxy # in case HOSTNAME ENV var is not set
   dumpEvents: 
     printReqFields: false # print type and source fields only
   streamsConfig:
@@ -79,6 +79,6 @@ frontEnd:
   timeZone: "EST"
 
 notify:
-  appName: nats-events-proxy
+  appName: cloudevents-nats-proxy
   errURL: http://healthcat-events/api/v1/errnotify
   

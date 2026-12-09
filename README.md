@@ -222,15 +222,19 @@ docker run --rm -p 8080:8080 \
 ### Kubernetes
 
 ```shell
-kubectl apply -k deployment/kustomize/nats-events-proxy/overlays/cicd/
+kubectl apply -k deployment/kustomize/cloudevents-nats-proxy/overlays/dev/
 ```
 
 The overlay's `secretGenerator` provisions the required
-`nats-events-proxy-config` secret from the checked-in
-`overlays/cicd/config/config.yaml` (mounted at `/app/etc`) — there are no
+`cloudevents-nats-proxy-config` secret from the checked-in
+`overlays/dev/config/config.yaml` (mounted at `/app/etc`) — there are no
 manual secret steps. The base manifests probe `/healthz` for both liveness
 and readiness; verify the rendered manifests with
-`kustomize build deployment/kustomize/nats-events-proxy/overlays/cicd/`.
+`kustomize build deployment/kustomize/cloudevents-nats-proxy/overlays/dev/`.
+
+The `dev` overlay targets a local kind cluster with ingress-nginx; apply the
+NATS dev overlay (`deployment/kustomize/nats/overlays/dev/`) first and expose
+`cloudevents-nats-proxy.local` via `/etc/hosts` or port-forward.
 
 ## Development
 

@@ -30,7 +30,7 @@ data:
       }
 
       location /api/v1/event { 
-       proxy_pass http://nats-events-proxy.app-health-5g.svc.cluster.local/api/v1/event; 
+       proxy_pass http://cloudevents-nats-proxy.app-health-5g.svc.cluster.local/api/v1/event; 
        proxy_ssl_verify off;
 
         limit_except POST {

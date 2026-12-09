@@ -1,15 +1,15 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: nats-events-proxy
+  name: cloudevents-nats-proxy
 spec:
   progressDeadlineSeconds: 600
   replicas: 1
   revisionHistoryLimit: 10
   selector:
     matchLabels:
-      app.kubernetes.io/instance: nats-events-proxy
-      app.kubernetes.io/name: nats-events-proxy
+      app.kubernetes.io/instance: cloudevents-nats-proxy
+      app.kubernetes.io/name: cloudevents-nats-proxy
   strategy:
     rollingUpdate:
       maxSurge: 25%
@@ -19,11 +19,11 @@ spec:
     metadata:
       creationTimestamp: null
       labels:
-        app.kubernetes.io/instance: nats-events-proxy
-        app.kubernetes.io/name: nats-events-proxy
+        app.kubernetes.io/instance: cloudevents-nats-proxy
+        app.kubernetes.io/name: cloudevents-nats-proxy
     spec:
       containers:
-      - name: nats-events-proxy
+      - name: cloudevents-nats-proxy
         image: ghcr.io/dgeorgievski/cloudevents-nats-proxy:latest
         imagePullPolicy: IfNotPresent
         livenessProbe:
@@ -66,12 +66,12 @@ spec:
       restartPolicy: Always
       schedulerName: default-scheduler
       securityContext: {}
-      serviceAccount: nats-events-proxy
-      serviceAccountName: nats-events-proxy
+      serviceAccount: cloudevents-nats-proxy
+      serviceAccountName: cloudevents-nats-proxy
       terminationGracePeriodSeconds: 30
       volumes:
       - name: config
         secret:
           defaultMode: 420
           optional: false
-          secretName: nats-events-proxy-config
+          secretName: cloudevents-nats-proxy-config

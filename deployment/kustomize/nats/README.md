@@ -9,7 +9,7 @@ kubectl apply -k deployment/kustomize/nats/overlays/dev/
 kubectl -n cloudevents-nats-proxy-dev rollout status deploy/nats
 
 The proxy overlay config
-(deployment/kustomize/nats-events-proxy/overlays/cicd/config/config.yaml)
+(deployment/kustomize/cloudevents-nats-proxy/overlays/dev/config/config.yaml)
 points `nats.url` at `nats.cloudevents-nats-proxy-dev.svc.cluster.local:4222`.
 
 JetStream storage is an emptyDir (dev-only): data is lost on pod restart. The

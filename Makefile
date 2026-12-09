@@ -63,10 +63,10 @@ version-set:
 	sed "s/$$escaped/$$next/g" pkg/version/version.go > "$$vtmp" && \
 	grep -qF "$$next" "$$vtmp" && \
 	ktmp="$$(mktemp)" && \
-	sed -E "s/^([[:space:]]*newTag:[[:space:]]*).*/\1$$next/" deployment/kustomize/nats-events-proxy/overlays/cicd/kustomization.yaml > "$$ktmp" && \
+	sed -E "s/^([[:space:]]*newTag:[[:space:]]*).*/\1$$next/" deployment/kustomize/cloudevents-nats-proxy/overlays/dev/kustomization.yaml > "$$ktmp" && \
 	grep -qF "newTag: $$next" "$$ktmp" && \
 	cat "$$vtmp" > pkg/version/version.go && \
-	cat "$$ktmp" > deployment/kustomize/nats-events-proxy/overlays/cicd/kustomization.yaml && \
+	cat "$$ktmp" > deployment/kustomize/cloudevents-nats-proxy/overlays/dev/kustomization.yaml && \
 	rm "$$vtmp" "$$ktmp" && \
 	echo "Version $$next set in code and kustomize"
 

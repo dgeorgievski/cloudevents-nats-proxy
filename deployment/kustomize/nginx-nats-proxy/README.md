@@ -1,6 +1,6 @@
 # Nginx Nats Proxy
 
-A nginx forward proxy for nats-events-proxy deployed in `ci-cd` cluster. The proxy is used to forward events traffic from air-gapped clusters that block outbound HTTP traffic.
+A nginx forward proxy for cloudevents-nats-proxy deployed in `ci-cd` cluster. The proxy is used to forward events traffic from air-gapped clusters that block outbound HTTP traffic.
 
 ## Test
 

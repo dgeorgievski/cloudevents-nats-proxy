@@ -14,7 +14,7 @@ var shippedConfigs = []string{
 	"etc/config-dev.yaml",
 	"etc/config-prod.yaml",
 	"etc/config.yaml", // default-loaded file; tripwire if it ever diverges from config-dev.yaml
-	"deployment/kustomize/nats-events-proxy/overlays/cicd/config/config.yaml",
+	"deployment/kustomize/cloudevents-nats-proxy/overlays/dev/config/config.yaml",
 }
 
 type routingDoc struct {
