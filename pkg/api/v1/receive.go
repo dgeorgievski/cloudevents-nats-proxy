@@ -2,18 +2,18 @@ package v1
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
-	"sync"
+	"regexp"
+	"strings"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/cloudevents/sdk-go/v2/binding"
-	client "github.com/cloudevents/sdk-go/v2/client"
 	thttp "github.com/cloudevents/sdk-go/v2/protocol/http"
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/logger"
 	tknats "github.com/dgeorgievski/cloudevents-nats-proxy/pkg/nats"
@@ -32,39 +32,37 @@ var log zerolog.Logger = logger.
 // body is buffered, so an oversized payload cannot exhaust per-request memory.
 const maxRequestBodyBytes = 1 << 20 // 1 MiB
 
-var (
-	receiver *client.EventReceiver
-	initErr  error
-	once     sync.Once
+// Error codes of the structured HTTP error contract
+// ({"error":{"code":"<code>","message":"<message>"}}).
+const (
+	codeMalformedEvent    = "malformed_event"
+	codeInvalidType       = "invalid_type"
+	codeUnreadableBody    = "unreadable_body"
+	codeBodyTooLarge      = "body_too_large"
+	codeNatsPublishFailed = "nats_publish_failed"
+	codeInternalError     = "internal_error"
 )
 
-// receiverOnce builds the shared CloudEvents HTTP protocol and event receiver
-// exactly once. It is safe for concurrent use across requests and does not
-// trigger a process-exit, so any setup failure is returned to the caller
-// instead of crashing the process.
-func receiverOnce() (*client.EventReceiver, error) {
-	once.Do(func() {
-		protocol, err := cloudevents.NewHTTP()
-		if err != nil {
-			initErr = err
-			return
-		}
+// versionTokenRe matches the CNE type version anchor: the last
+// dot-separated token of a type MUST be v<major> where <major> is a positive
+// integer (v1, v2, …, v10, …).
+var versionTokenRe = regexp.MustCompile(`^v[1-9][0-9]*$`)
 
-		r, err := cloudevents.NewHTTPReceiveHandler(context.Background(), protocol, tknats.ProcessEvent)
-		if err != nil {
-			initErr = err
-			return
-		}
+// processEvent is the indirection through which EventsHandler hands decoded
+// events to the NATS publish path (pkg/nats.ProcessEvent). It is a variable so
+// tests can exercise the handler without a live NATS connection.
+var processEvent = tknats.ProcessEvent
 
-		receiver = r
-	})
-
-	return receiver, initErr
-}
-
-// EventsHandler rejects malformed CloudEvents with HTTP 4xx and logs the
-// failure at Error level. A bad request is a client error, not a
-// process-terminating one, so the server stays up after any malformed input.
+// EventsHandler implements the CNE ingestion contract: it accepts CloudEvents
+// 1.0 in both structured mode (application/cloudevents+json) and binary mode
+// (Ce-* headers), validates the required attributes and the CNE type grammar,
+// publishes to NATS with subject = event type, and answers with the structured
+// JSON contract: 200 {"data":{"id","subject"}} on success, and
+// {"error":{"code","message"}} with 4xx/5xx status on failure. The dataschema
+// attribute is treated as an opaque identifier and never dereferenced
+// (anti-SSRF). Rejected requests are logged at Error level; a bad request is a
+// client error, not a process-terminating one, so the server stays up after
+// any malformed input.
 func EventsHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		rid := newRequestID()
@@ -84,7 +82,8 @@ func EventsHandler() gin.HandlerFunc {
 					Int64("max_request_body_bytes", maxRequestBodyBytes).
 					Msg("Request body exceeds size limit")
 
-				c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+				writeError(c, http.StatusRequestEntityTooLarge, codeBodyTooLarge,
+					"request body exceeds the 1 MiB limit")
 				return
 			}
 
@@ -93,46 +92,147 @@ func EventsHandler() gin.HandlerFunc {
 				Str("request_id", rid).
 				Msg("Failed to read request body")
 
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
+			writeError(c, http.StatusBadRequest, codeUnreadableBody, "failed to read request body")
 			return
 		}
 
-		// gin buffers the body; restore it so the CloudEvents SDK can read it
-		// both for pre-validation and for the delegated ServeHTTP.
+		// gin buffers the body; restore it so the CloudEvents SDK can parse it
+		// (structured envelope or binary payload).
 		c.Request.Body = io.NopCloser(bytes.NewReader(body))
 
-		// Pre-validate the incoming CloudEvent with the SDK decoders so a
-		// malformed request fails fast with 4xx instead of being forwarded.
-		msg := thttp.NewMessageFromHttpRequest(c.Request)
-		if _, derr := binding.ToEvent(c.Request.Context(), msg); derr != nil {
-			logEvent(rid, body, derr).Msg("Rejected malformed CloudEvent")
-
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "malformed cloudevent request"})
-			return
-		}
-
-		// ToEvent consumed the body; restore it again for the delegated handler.
-		c.Request.Body = io.NopCloser(bytes.NewReader(body))
-
-		recv, err := receiverOnce()
+		event, err := decodeEvent(c.Request)
 		if err != nil {
-			log.Error().
-				Err(err).
-				Str("request_id", rid).
-				Msg("Failed to initialize CloudEvents receiver")
+			logEvent(rid, body, err).Msg("Rejected malformed CloudEvent")
 
-			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+			writeError(c, http.StatusBadRequest, codeMalformedEvent, err.Error())
 			return
 		}
 
-		// Delegate to the SDK for NATS processing. Validation errors still map
-		// to 400 and NATS-down to 500 here.
-		recv.ServeHTTP(c.Writer, c.Request)
+		if err := validateType(event.Type()); err != nil {
+			logEvent(rid, body, err).Msg("Rejected event with invalid type")
+
+			writeError(c, http.StatusBadRequest, codeInvalidType, err.Error())
+			return
+		}
+
+		// Deterministic routing: ProcessEvent publishes to subject = event
+		// type. NATS-side failures surface as 500 nats_publish_failed; any
+		// other failure is internal.
+		if err := processEvent(*event); err != nil {
+			if errors.Is(err, tknats.ErrNatsPublish) {
+				log.Error().
+					Err(err).
+					Str("request_id", rid).
+					Str("event_id", event.ID()).
+					Str("subject", event.Type()).
+					Msg("NATS publish failed")
+
+				writeError(c, http.StatusInternalServerError, codeNatsPublishFailed,
+					"failed to publish event to NATS")
+			} else {
+				log.Error().
+					Err(err).
+					Str("request_id", rid).
+					Str("event_id", event.ID()).
+					Msg("Internal error processing event")
+
+				writeError(c, http.StatusInternalServerError, codeInternalError, "internal error")
+			}
+			return
+		}
+
+		c.JSON(http.StatusOK, gin.H{
+			"data": gin.H{
+				"id":      event.ID(),
+				"subject": event.Type(),
+			},
+		})
 	}
 }
 
+// decodeEvent parses the request into a CloudEvent with the SDK's HTTP
+// protocol — structured mode for application/cloudevents+json bodies, binary
+// mode for Ce-* headers — and enforces the CNE required-attribute contract:
+// specversion MUST be "1.0", and id, source and type MUST be non-empty.
+// Optional attributes (subject, time, datacontenttype, dataschema) are passed
+// through without validation; dataschema is an opaque identifier that is
+// never fetched or dereferenced (anti-SSRF).
+func decodeEvent(req *http.Request) (*cloudevents.Event, error) {
+	normalizeDataContentTypeHeader(req)
+
+	msg := thttp.NewMessageFromHttpRequest(req)
+
+	event, err := binding.ToEvent(req.Context(), msg)
+	if err != nil {
+		return nil, fmt.Errorf("cannot parse CloudEvent: %w", err)
+	}
+
+	if event.SpecVersion() != cloudevents.VersionV1 {
+		return nil, fmt.Errorf("specversion must be %q, got %q",
+			cloudevents.VersionV1, event.SpecVersion())
+	}
+	if strings.TrimSpace(event.ID()) == "" {
+		return nil, errors.New("required attribute id is missing")
+	}
+	if strings.TrimSpace(event.Source()) == "" {
+		return nil, errors.New("required attribute source is missing")
+	}
+	if strings.TrimSpace(event.Type()) == "" {
+		return nil, errors.New("required attribute type is missing")
+	}
+
+	return event, nil
+}
+
+// normalizeDataContentTypeHeader maps the CNE-conventional Ce-Datacontenttype
+// header onto the representation the SDK's HTTP binary binding understands
+// natively: the datacontenttype attribute rides on the Content-Type header,
+// and the SDK rejects Ce-Datacontenttype as a spec-attribute overwrite via an
+// extension. Producers that send Ce-Datacontenttype per the contract examples
+// get it honored — its value moves onto Content-Type (the explicit attribute
+// wins over a generic Content-Type) — instead of being rejected.
+func normalizeDataContentTypeHeader(req *http.Request) {
+	if dct := req.Header.Get("Ce-Datacontenttype"); dct != "" {
+		req.Header.Set("Content-Type", dct)
+	}
+	req.Header.Del("Ce-Datacontenttype")
+}
+
+// validateType enforces the structural checks of the CNE type naming grammar:
+// the type MUST have at least 4 dot-separated tokens and its last token MUST
+// match ^v[1-9][0-9]*$ (a positive major version). The reverse-DNS prefix and
+// the domain/event tokens are conventions and are deliberately not enforced.
+func validateType(t string) error {
+	tokens := strings.Split(t, ".")
+	if len(tokens) < 4 {
+		return fmt.Errorf("event type %q must have at least 4 dot-separated tokens", t)
+	}
+	if !versionTokenRe.MatchString(tokens[len(tokens)-1]) {
+		return fmt.Errorf("event type %q must end with a version token matching v<major> (e.g. v1)", t)
+	}
+	return nil
+}
+
+// errorBody is the structured HTTP error contract:
+// {"error":{"code":"<code>","message":"<message>"}}.
+type errorBody struct {
+	Error errorDetail `json:"error"`
+}
+
+// errorDetail carries the machine-readable code and the human-readable
+// message of a rejected request.
+type errorDetail struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// writeError rejects the request with the structured error contract.
+func writeError(c *gin.Context, status int, code, message string) {
+	c.AbortWithStatusJSON(status, errorBody{Error: errorDetail{Code: code, Message: message}})
+}
+
 // logEvent builds the structured Error log for a rejected request, tagging it
-// with a request id and the event id/source when the body is parseable JSON.
+// with a request id and the event id/source/type when the body is parseable JSON.
 func logEvent(rid string, body []byte, err error) *zerolog.Event {
 	id, source, ceType := probeEvent(body)
 
