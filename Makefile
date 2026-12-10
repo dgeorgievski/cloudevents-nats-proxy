@@ -1,7 +1,6 @@
-# Makefile for releasing podinfo
+# Makefile for cloudevents-nats-proxy
 #
 # The release version is controlled from pkg/version
-
 TAG?=latest
 NAME:=nats-events-proxy
 MODULE:=github.com/dgeorgievski/cloudevents-nats-proxy
@@ -11,49 +10,53 @@ DOCKER_IMAGE_NAME:=$(DOCKER_REPOSITORY)/$(IMAGE_NAME)
 GIT_COMMIT:=$(shell git describe --dirty --always)
 VERSION:=$(shell grep 'VERSION' pkg/version/version.go | awk '{ print $$4 }' | tr -d '"')
 EXTRA_RUN_ARGS?=
+LDFLAGS=-ldflags "-s -w -X '$(MODULE)/pkg/version.REVISION=$(GIT_COMMIT)'"
 
-run:
-	go run -ldflags "-s -w -X '$(MODULE)/pkg/version.REVISION=$(GIT_COMMIT)'" main.go  $(EXTRA_RUN_ARGS)
+.DEFAULT_GOAL := help
+
+help: ## Show this help
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-15s\033[0m %s\n", $$1, $$2}'
+
+run: ## Run the application locally
+	go run $(LDFLAGS) main.go $(EXTRA_RUN_ARGS)
 
 .PHONY: test
-test:
-	go test ./... -coverprofile cover.out
+test: ## Run tests with coverage
+	go test ./... -race -count=1 -coverprofile cover.out
 
-build:
-	GIT_COMMIT=$$(git rev-list -1 HEAD) && go build  -ldflags "-s -w -X '$(MODULE)/pkg/version.REVISION=$$GIT_COMMIT'" -o ./bin/${NAME}
+build: ## Build the binary
+	go build $(LDFLAGS) -o ./bin/$(NAME)
 
-tidy:
-	rm -f go.sum; go mod tidy
+tidy: ## Tidy go modules
+	go mod tidy
 
-fmt:
+fmt: ## Format and lint Go code
 	gofmt -l -s -w ./
 	goimports -l -w ./
 
-
-build-docker:
+build-docker: ## Build Docker image with version tag
 	docker build \
 	 --build-arg REVISION="$(GIT_COMMIT)" \
 	 -t $(DOCKER_IMAGE_NAME):$(VERSION) .
 
-fast-docker:
-	GIT_COMMIT=$$(git rev-list -1 HEAD) && CGO_ENABLED=0 go build -installsuffix cgo \
-	-ldflags "-s -w -X '$(MODULE)/pkg/version.REVISION=$$GIT_COMMIT'" \
-	-o bin/${NAME}
+fast-docker: ## Build binary locally then Docker image (no multi-stage build)
+	CGO_ENABLED=0 go build -installsuffix cgo \
+	$(LDFLAGS) \
+	-o bin/$(NAME)
 
 	docker build -t $(DOCKER_IMAGE_NAME):$(VERSION) -f Dockerfile.tilt .
 
-
-test-docker:
+test-docker: ## Run tests in Docker (not yet implemented)
 	@echo "Coming soon"
 
-push-docker:
+push-docker: ## Push Docker image to registry
 	docker push $(DOCKER_IMAGE_NAME):$(VERSION)
 
-version-get:
+version-get: ## Print current version
 	@echo "Current version $(VERSION)"
 
 .PHONY: version-set
-version-set:
+version-set: ## Set version in code and kustomize (usage: make version-set TAG=x.y.z)
 	@next="$(TAG)" && \
 	current="$(VERSION)" && \
 	escaped="$$(printf '%s' "$$current" | sed 's/\./\\./g')" && \
@@ -70,12 +73,12 @@ version-set:
 	rm "$$vtmp" "$$ktmp" && \
 	echo "Version $$next set in code and kustomize"
 
-tag:
+tag: ## Tag and push current version
 	git tag $(VERSION)
 	git push origin $(VERSION)
 
 .PHONY: pre-pr
-pre-pr:
+pre-pr: ## Run all pre-PR checks (lint, test, vet, docker build)
 	@echo "=== 1. LINT ==="
 	@test -z "$$(gofmt -l -s .)" || (echo "gofmt failed:"; gofmt -l -s .; exit 1)
 	@test -z "$$(goimports -l .)" || (echo "goimports failed:"; goimports -l .; exit 1)
@@ -87,5 +90,5 @@ pre-pr:
 	@echo "=== 3. GOVULNCHECK ==="
 	govulncheck ./...
 	@echo "=== 4. DOCKER BUILD ==="
-	docker build --build-arg REVISION="$$(git rev-parse HEAD)" -t local-pre-pr-check:ci .
+	docker build --build-arg REVISION="$(GIT_COMMIT)" -t local-pre-pr-check:ci .
 
