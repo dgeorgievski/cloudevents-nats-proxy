@@ -67,11 +67,12 @@ func TestIsNatsConnectedFlagReconnect(t *testing.T) {
 // self-healing recreate path) must run concurrently without a data race on the
 // package-level JetStream state (guarded by the mu in jetStreamEnc()).
 //
-// One running server, ~2s of concurrent goroutines. ProcessEvent with no routing
-// filters returns without publishing (never touches the server); SetupStreamsConsumers
-// is the sole AddStream caller so its server calls never overlap (avoiding a
-// nats-server-side race on the same stream, which would be a test artifact). No
-// reconnect callback and no cross-test notify race.
+// One running server, ~2s of concurrent goroutines. ProcessEvent publishes to
+// the live server (subject = event type, covered by the sample stream's
+// "events.>" subject); SetupStreamsConsumers is the sole AddStream caller so
+// its server calls never overlap (avoiding a nats-server-side race on the same
+// stream, which would be a test artifact). No reconnect callback and no
+// cross-test notify race.
 func TestProcessEventSetupConcurrentNoRace(t *testing.T) {
 	resetNatsState(t)
 	srv := startNats(t)
@@ -92,7 +93,7 @@ func TestProcessEventSetupConcurrentNoRace(t *testing.T) {
 	)
 
 	// ProcessEvent reads the shared JetStream state (read lock) and the
-	// isNatsConnected flag. With no routing filters it returns without publishing.
+	// isNatsConnected flag, then publishes to the live server.
 	for range 4 {
 		wg.Add(1)
 		go func() {
@@ -102,7 +103,7 @@ func TestProcessEventSetupConcurrentNoRace(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					_ = ProcessEvent(newEvent("healthcat.tekton", "src"))
+					_ = ProcessEvent(newEvent("events.concurrent", "src"))
 				}
 			}
 		}()

@@ -2,6 +2,7 @@ package nats
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,7 +15,7 @@ import (
 
 // mockPublisher is a test stand-in for the narrow jsPublisher interface installed
 // as the package js. It records every PublishAsync call and returns a
-// configurable ack/error so the routing paths can be exercised without a server.
+// configurable ack/error so the publish path can be exercised without a server.
 type mockPublisher struct {
 	mu     sync.Mutex
 	calls  []mockCall
@@ -47,6 +48,12 @@ func (m *mockPublisher) subjects() []string {
 	return out
 }
 
+func (m *mockPublisher) calls0() []mockCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]mockCall(nil), m.calls...)
+}
+
 // mockAckFuture delivers exactly one outcome: a successful ack on Ok() when
 // err is nil, otherwise the error on Err(). Exactly one channel is ever armed,
 // so ProcessEvent's select is deterministic.
@@ -74,23 +81,13 @@ func (f *mockAckFuture) Msg() *nats.Msg {
 	return &nats.Msg{Subject: "test", Reply: "test.reply"}
 }
 
-// errExpr is an expression that parses fine but fails at Evaluate time, pinning
-// the eval-error path of ProcessEvent deterministically.
-type errExpr struct{}
-
-func (errExpr) Evaluate(cloudevents.Event) (interface{}, error) {
-	return nil, errors.New("eval boom")
-}
-
 // installPublishMock wires the package-level publish state for a test: a mock
-// installed as js, the connected flag armed, DumpEvents disabled, and ceSql
-// populated from the given filters. Every mutated piece of package state is
-// restored via t.Cleanup.
-func installPublishMock(t *testing.T, filters []config.FilterRule, pubErr error, ackErr error) *mockPublisher {
+// installed as js and the connected flag armed, with DumpEvents disabled.
+// Every mutated piece of package state is restored via t.Cleanup.
+func installPublishMock(t *testing.T, pubErr error, ackErr error) *mockPublisher {
 	t.Helper()
 
 	oldJS := js
-	oldCeSql := ceSql
 	oldConnected := isNatsConnected.Load()
 	oldDump := config.Conf.Nats.DumpEvents
 
@@ -98,7 +95,6 @@ func installPublishMock(t *testing.T, filters []config.FilterRule, pubErr error,
 
 	config.Conf.Nats.DumpEvents = nil
 	isNatsConnected.Store(true)
-	ceSql = parseRoutingFilters(filters)
 	mu.Lock()
 	js = mock
 	mu.Unlock()
@@ -106,7 +102,6 @@ func installPublishMock(t *testing.T, filters []config.FilterRule, pubErr error,
 	t.Cleanup(func() {
 		config.Conf.Nats.DumpEvents = oldDump
 		isNatsConnected.Store(oldConnected)
-		ceSql = oldCeSql
 		mu.Lock()
 		js = oldJS
 		mu.Unlock()
@@ -122,168 +117,59 @@ func callProcessEvent(t *testing.T, e cloudevents.Event) error {
 	return ProcessEvent(e)
 }
 
-// TestProcessEventPublishesToEventType verifies a matching rule with target
-// CE_TYPE publishes to the event's type, not to the literal target string.
+// TestProcessEventPublishesToEventType verifies the deterministic contract:
+// the event is published to its own type, and the published payload is the
+// marshalled CloudEvent envelope (id and type carried through).
 func TestProcessEventPublishesToEventType(t *testing.T) {
-	mock := installPublishMock(t, []config.FilterRule{
-		{Name: "tekton", Target: "CE_TYPE", Cel: "type = 'healthcat.tekton'"},
-	}, nil, nil)
+	mock := installPublishMock(t, nil, nil)
 
-	if err := callProcessEvent(t, newEvent("healthcat.tekton", "src")); err != nil {
+	eventType := "io.cne.k8s.deployment-state.v1"
+	if err := callProcessEvent(t, newEvent(eventType, "src")); err != nil {
 		t.Fatalf("ProcessEvent returned error: %v", err)
 	}
 
-	subjects := mock.subjects()
-	if len(subjects) != 1 || subjects[0] != "healthcat.tekton" {
-		t.Fatalf("expected one publish to event type, got %v", subjects)
+	calls := mock.calls0()
+	if len(calls) != 1 {
+		t.Fatalf("expected exactly one publish, got %d", len(calls))
+	}
+	if calls[0].subject != eventType {
+		t.Errorf("publish subject %q, want %q", calls[0].subject, eventType)
+	}
+	data := string(calls[0].data)
+	if !strings.Contains(data, eventType) || !strings.Contains(data, "test-id") {
+		t.Errorf("published payload is not the marshalled event: %s", data)
 	}
 }
 
-// TestProcessEventPublishesToLiteralTarget verifies a matching rule with a
-// literal target publishes to that target.
-func TestProcessEventPublishesToLiteralTarget(t *testing.T) {
-	mock := installPublishMock(t, []config.FilterRule{
-		{Name: "literal", Target: "events.custom", Cel: "type = 'healthcat.tekton'"},
-	}, nil, nil)
+// TestProcessEventExactlyOnce pins the exactly-once contract: one event
+// results in exactly one PublishAsync call — no fan-out, no retries.
+func TestProcessEventExactlyOnce(t *testing.T) {
+	mock := installPublishMock(t, nil, nil)
 
-	if err := callProcessEvent(t, newEvent("healthcat.tekton", "src")); err != nil {
+	if err := callProcessEvent(t, newEvent("io.cne.testing.result.v1", "src")); err != nil {
 		t.Fatalf("ProcessEvent returned error: %v", err)
 	}
-
-	subjects := mock.subjects()
-	if len(subjects) != 1 || subjects[0] != "events.custom" {
-		t.Fatalf("expected one publish to literal target, got %v", subjects)
-	}
-}
-
-// TestProcessEventNoMatchPublishesNothing verifies a non-matching rule publishes
-// nothing and returns nil.
-func TestProcessEventNoMatchPublishesNothing(t *testing.T) {
-	mock := installPublishMock(t, []config.FilterRule{
-		{Name: "not-tekton", Target: "CE_TYPE", Cel: "type = 'other.type'"},
-	}, nil, nil)
-
-	if err := callProcessEvent(t, newEvent("healthcat.tekton", "src")); err != nil {
-		t.Fatalf("ProcessEvent returned error: %v", err)
-	}
-	if subjects := mock.subjects(); len(subjects) != 0 {
-		t.Fatalf("expected no publishes, got %v", subjects)
-	}
-}
-
-// TestProcessEventMultipleMatches publishes once per matching rule.
-func TestProcessEventMultipleMatches(t *testing.T) {
-	mock := installPublishMock(t, []config.FilterRule{
-		{Name: "a", Target: "a.example", Cel: "type = 'healthcat.tekton'"},
-		{Name: "b", Target: "b.example", Cel: "type = 'healthcat.tekton'"},
-		{Name: "c", Target: "c.example", Cel: "type = 'healthcat.argocd'"},
-	}, nil, nil)
-
-	if err := callProcessEvent(t, newEvent("healthcat.tekton", "src")); err != nil {
-		t.Fatalf("ProcessEvent returned error: %v", err)
-	}
-
-	subjects := mock.subjects()
-	if len(subjects) != 2 {
-		t.Fatalf("expected 2 publishes (one per match), got %v", subjects)
-	}
-	if subjects[0] != "a.example" || subjects[1] != "b.example" {
-		t.Fatalf("expected publishes to a.example and b.example, got %v", subjects)
-	}
-}
-
-// TestProcessEventEvalErrorPublishesNothing pins the eval-error path: a rule
-// whose expression fails at Evaluate time is logged, surfaced, and skipped.
-func TestProcessEventEvalErrorPublishesNothing(t *testing.T) {
-	mock := installPublishMock(t, []config.FilterRule{
-		{Name: "valid", Target: "CE_TYPE", Cel: "type = 'other.type'"},
-	}, nil, nil)
-
-	// Inject an expression that parses fine but errors at Evaluate time.
-	old := ceSql
-	ceSql = append(append([]ceSqlParsed(nil), old...), ceSqlParsed{
-		name:   "boom",
-		target: "CE_TYPE",
-		exp:    errExpr{},
-	})
-	t.Cleanup(func() { ceSql = old })
-
-	if err := callProcessEvent(t, newEvent("healthcat.tekton", "src")); err != nil {
-		t.Fatalf("ProcessEvent returned error: %v", err)
-	}
-	if subjects := mock.subjects(); len(subjects) != 0 {
-		t.Fatalf("expected no publishes on eval error, got %v", subjects)
-	}
-}
-
-// TestProcessEventNonBoolEvalPublishesNothing pins the default: arm — an
-// evaluation result that is not a bool publishes nothing and returns nil.
-func TestProcessEventNonBoolEvalPublishesNothing(t *testing.T) {
-	mock := installPublishMock(t, []config.FilterRule{
-		{Name: "left", Target: "CE_TYPE", Cel: "left(type, 16)"},
-	}, nil, nil)
-
-	if err := callProcessEvent(t, newEvent("healthcat.tekton", "src")); err != nil {
-		t.Fatalf("ProcessEvent returned error: %v", err)
-	}
-	if subjects := mock.subjects(); len(subjects) != 0 {
-		t.Fatalf("expected no publishes for a non-bool result, got %v", subjects)
-	}
-}
-
-// TestProcessEventCETypeSlashQuirkPinsLiteralSubject pins the routing quirk: a
-// matching filter with target "CE_TYPE/" publishes to the literal subject
-// "CE_TYPE/", not to the event type (ProcessEvent compares targets exactly).
-func TestProcessEventCETypeSlashQuirkPinsLiteralSubject(t *testing.T) {
-	mock := installPublishMock(t, []config.FilterRule{
-		{Name: "quirky", Target: "CE_TYPE/", Cel: "type = 'healthcat.tekton'"},
-	}, nil, nil)
-
-	if err := callProcessEvent(t, newEvent("healthcat.tekton", "src")); err != nil {
-		t.Fatalf("ProcessEvent returned error: %v", err)
-	}
-	subjects := mock.subjects()
-	if len(subjects) != 1 || subjects[0] != "CE_TYPE/" {
-		t.Fatalf("expected publish to literal subject CE_TYPE/, got %v", subjects)
-	}
-}
-
-// TestProcessEventParseErrorPublishesNothing pins the parse-failure path end to
-// end: a filter that cannot parse is skipped, nothing is published, and a
-// failure notification is surfaced.
-func TestProcessEventParseErrorPublishesNothing(t *testing.T) {
-	postsBefore := atomic.LoadInt32(&notifyPosts)
-	mock := installPublishMock(t, []config.FilterRule{
-		{Name: "bad", Target: "CE_TYPE", Cel: "this is not valid cel at all ((("},
-	}, nil, nil)
-
-	if err := callProcessEvent(t, newEvent("healthcat.tekton", "src")); err != nil {
-		t.Fatalf("ProcessEvent returned error: %v", err)
-	}
-	if subjects := mock.subjects(); len(subjects) != 0 {
-		t.Fatalf("expected no publishes after parse failure, got %v", subjects)
-	}
-	if !waitFor(t, 3*time.Second, func() bool {
-		return atomic.LoadInt32(&notifyPosts) > postsBefore
-	}) {
-		t.Fatal("expected a failure notification for the parse error")
+	if got := len(mock.calls0()); got != 1 {
+		t.Fatalf("expected exactly 1 PublishAsync call, got %d", got)
 	}
 }
 
 // TestProcessEventPublishErrorNotifies pins that a synchronous PublishAsync
-// failure is both returned to the caller and surfaced via notification.
+// failure is both returned to the caller (wrapped with ErrNatsPublish) and
+// surfaced via notification.
 func TestProcessEventPublishErrorNotifies(t *testing.T) {
 	pubErr := errors.New("publish boom")
 	postsBefore := atomic.LoadInt32(&notifyPosts)
-	installPublishMock(t, []config.FilterRule{
-		{Name: "tekton", Target: "CE_TYPE", Cel: "type = 'healthcat.tekton'"},
-	}, pubErr, nil)
+	installPublishMock(t, pubErr, nil)
 
-	err := callProcessEvent(t, newEvent("healthcat.tekton", "src"))
+	err := callProcessEvent(t, newEvent("io.cne.k8s.deployment-state.v1", "src"))
 	if err == nil {
 		t.Fatal("expected the PublishAsync error to be returned")
 	}
-	if err.Error() != pubErr.Error() {
+	if !errors.Is(err, ErrNatsPublish) {
+		t.Errorf("expected the error to wrap ErrNatsPublish, got %v", err)
+	}
+	if !strings.Contains(err.Error(), pubErr.Error()) {
 		t.Errorf("expected returned error %q, got %q", pubErr.Error(), err.Error())
 	}
 	if !waitFor(t, 3*time.Second, func() bool {
@@ -293,18 +179,24 @@ func TestProcessEventPublishErrorNotifies(t *testing.T) {
 	}
 }
 
-// TestProcessEventAckErrorReturnsNil pins the asymmetry in current behavior: a
-// publish whose ack future delivers an error returns nil (the error is swallowed
-// into a notification), unlike a synchronous PublishAsync failure.
-func TestProcessEventAckErrorReturnsNil(t *testing.T) {
+// TestProcessEventAckErrorReturnsError pins the no-silent-failure contract: a
+// publish whose ack future delivers an error (e.g. stream not found) is
+// returned to the caller, wrapped with ErrNatsPublish, and surfaced via
+// notification — the HTTP layer answers 500 instead of a false 200.
+func TestProcessEventAckErrorReturnsError(t *testing.T) {
 	ackErr := errors.New("ack boom")
 	postsBefore := atomic.LoadInt32(&notifyPosts)
-	installPublishMock(t, []config.FilterRule{
-		{Name: "tekton", Target: "CE_TYPE", Cel: "type = 'healthcat.tekton'"},
-	}, nil, ackErr)
+	installPublishMock(t, nil, ackErr)
 
-	if err := callProcessEvent(t, newEvent("healthcat.tekton", "src")); err != nil {
-		t.Fatalf("ack error should be swallowed into a notification and return nil, got: %v", err)
+	err := callProcessEvent(t, newEvent("io.cne.k8s.deployment-state.v1", "src"))
+	if err == nil {
+		t.Fatal("expected the ack error to be returned, got nil")
+	}
+	if !errors.Is(err, ErrNatsPublish) {
+		t.Errorf("expected the error to wrap ErrNatsPublish, got %v", err)
+	}
+	if !strings.Contains(err.Error(), ackErr.Error()) {
+		t.Errorf("expected returned error %q, got %q", ackErr.Error(), err.Error())
 	}
 	if !waitFor(t, 3*time.Second, func() bool {
 		return atomic.LoadInt32(&notifyPosts) > postsBefore

@@ -14,7 +14,6 @@ import (
 
 type Config struct {
 	Server  Server
-	Routing Routing `json:"routing"`
 	Nats    Nats
 	Notify  Notify
 	Metrics Metrics
@@ -27,14 +26,9 @@ type Server struct {
 	ShutdownTimeout time.Duration
 }
 
-type Stream string
-type Consumer string
-
 type Nats struct {
 	Url               string
 	Port              int
-	Stream            Stream
-	Consumer          Consumer
 	ClientDefaultName string
 	DumpEvents        *DumpEvents
 	StreamsConfig     []StreamConfig
@@ -64,17 +58,6 @@ type Setup struct {
 // If enabled events are dumped to stdout
 type DumpEvents struct {
 	PrintReqFields bool // print type and source
-}
-
-type Routing struct {
-	Filters []FilterRule `json:"filters"`
-}
-
-// Routing path for cloudevents
-type FilterRule struct {
-	Name   string `json:"name"`
-	Target string `json:"target"`
-	Cel    string `json:"cel,omitempty"`
 }
 
 type StreamConfig struct {
@@ -214,7 +197,6 @@ func init() {
 		Dur("shutdownTimeout", Conf.Server.ShutdownTimeout).
 		Str("natsUrl", Conf.Nats.Url).
 		Int("natsPort", Conf.Nats.Port).
-		Int("route_filters", len(Conf.Routing.Filters)).
 		Bool("metrics.enabled", Conf.Metrics.Enabled).
 		Msg("Config loaded successfully")
 

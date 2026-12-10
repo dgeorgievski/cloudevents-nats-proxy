@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -22,9 +23,16 @@ import (
 )
 
 // TestHTTPToNATSIntegration drives the real production wiring — the gin engine
-// with the same routes as main() — against an embedded NATS server, and asserts:
-//   - a spec-valid CloudEvent POST returns HTTP 200 and lands in the EVENTS stream, and
-//   - spec-invalid / invalid-JSON POSTs are rejected with 4xx without publishing.
+// with the same routes as main() — against an embedded NATS server, and asserts
+// the CNE contract end to end:
+//   - a spec-valid structured CloudEvent POST returns 200 {"data":{"id","subject"}}
+//     and lands on the NATS subject equal to its type, captured by the
+//     wildcard stream;
+//   - binary mode (Ce-* headers) and a no-payload event follow the same
+//     contract;
+//   - spec-invalid / invalid-JSON POSTs are rejected with 400 malformed_event
+//     without publishing;
+//   - a type failing the CNE grammar is rejected with 400 invalid_type.
 //
 // No live cluster, no Docker daemon: the JetStream server is embedded via
 // nats-server/v2/test on a random port with a temp store dir.
@@ -58,7 +66,6 @@ func TestHTTPToNATSIntegration(t *testing.T) {
 	savedDump := config.Conf.Nats.DumpEvents
 	savedStreams := config.Conf.Nats.StreamsConfig
 	savedConsumers := config.Conf.Nats.ConsumersConfig
-	savedFilters := config.Conf.Routing.Filters
 	t.Cleanup(func() {
 		config.Conf.Nats.Url = savedUrl
 		config.Conf.Nats.Port = savedPort
@@ -66,25 +73,23 @@ func TestHTTPToNATSIntegration(t *testing.T) {
 		config.Conf.Nats.DumpEvents = savedDump
 		config.Conf.Nats.StreamsConfig = savedStreams
 		config.Conf.Nats.ConsumersConfig = savedConsumers
-		config.Conf.Routing.Filters = savedFilters
 	})
 
 	config.Conf.Nats.Url = "127.0.0.1"
 	config.Conf.Nats.Port = addr.Port
 	config.Conf.Nats.ClientDefaultName = "integration-test-client"
 	config.Conf.Nats.DumpEvents = nil
+	// The stream subscribes with an event-type wildcard: every CNE event under
+	// io.cne.* is captured by its type-as-subject routing.
 	config.Conf.Nats.StreamsConfig = []config.StreamConfig{
 		{
 			Name:     "EVENTS",
-			Subjects: []string{"com.example.test"},
+			Subjects: []string{"io.cne.>"},
 			Storage:  "memory",
 			Rplicas:  1,
 		},
 	}
 	config.Conf.Nats.ConsumersConfig = nil
-	config.Conf.Routing.Filters = []config.FilterRule{
-		{Name: "integration-test", Target: "CE_TYPE", Cel: "type = 'com.example.test'"},
-	}
 
 	// Exercise the real boot path: connect → wire → create the stream.
 	if err := tknats.Setup(context.Background(), tknats.SetupOptions{FailFast: true}); err != nil {
@@ -133,71 +138,158 @@ func TestHTTPToNATSIntegration(t *testing.T) {
 		return info.State.Msgs
 	}
 
-	postEvent := func(body string) *http.Response {
+	// postEvent POSTs a body with the given headers and returns the response
+	// plus its raw body.
+	postEvent := func(body string, headers map[string]string) (*http.Response, string) {
 		t.Helper()
-		resp, err := http.Post(ts.URL+"/api/v1/event", "application/cloudevents+json", strings.NewReader(body))
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/event", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("POST /api/v1/event: %v", err)
 		}
 		defer resp.Body.Close()
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return resp
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read response body: %v", err)
+		}
+		return resp, string(raw)
 	}
 
-	// --- Valid case -----------------------------------------------------------
-	validBody := `{"specversion":"1.0","id":"integration-test-event-1","source":"/test/integration","type":"com.example.test","data":{"foo":"bar"}}`
-	resp := postEvent(validBody)
+	// checkSuccess verifies the 200 success contract: data.id (the event id)
+	// and data.subject (always equal to the event type).
+	checkSuccess := func(respBody, wantID, wantSubject string) {
+		t.Helper()
+		var success struct {
+			Data struct {
+				ID      string `json:"id"`
+				Subject string `json:"subject"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(respBody), &success); err != nil {
+			t.Fatalf("success response is not the structured contract: %v (body: %s)", err, respBody)
+		}
+		if success.Data.ID != wantID {
+			t.Errorf("data.id = %q, want %q", success.Data.ID, wantID)
+		}
+		if success.Data.Subject != wantSubject {
+			t.Errorf("data.subject = %q, want %q", success.Data.Subject, wantSubject)
+		}
+	}
+
+	// fetchOne pulls a single message from subject and verifies the subject
+	// (deterministic type-as-subject routing) and the event id in the payload.
+	fetchOne := func(subject, wantID string) {
+		t.Helper()
+		sub, err := pjs.PullSubscribe(subject, "")
+		if err != nil {
+			t.Fatalf("PullSubscribe(%s): %v", subject, err)
+		}
+		fetched, err := sub.Fetch(1, nats.MaxWait(5*time.Second))
+		if err != nil {
+			t.Fatalf("Fetch(%s): %v", subject, err)
+		}
+		if len(fetched) != 1 {
+			t.Fatalf("expected 1 fetched message on %s, got %d", subject, len(fetched))
+		}
+		if fetched[0].Subject != subject {
+			t.Errorf("fetched message subject = %q, want %q", fetched[0].Subject, subject)
+		}
+		if !strings.Contains(string(fetched[0].Data), wantID) {
+			t.Errorf("fetched payload missing event id %q, got: %s", wantID, fetched[0].Data)
+		}
+	}
+
+	// --- Valid case (structured mode, CNE type) --------------------------------
+	eventType := "io.cne.integration.event.v1"
+	validBody := `{"specversion":"1.0","id":"integration-test-event-1","source":"/test/integration","type":"` + eventType + `","data":{"foo":"bar"}}`
+	resp, body := postEvent(validBody, map[string]string{"Content-Type": "application/cloudevents+json"})
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("valid event: got HTTP %d, want 200", resp.StatusCode)
+		t.Fatalf("valid event: got HTTP %d, want 200 (body: %s)", resp.StatusCode, body)
 	}
+	checkSuccess(body, "integration-test-event-1", eventType)
 
-	// Bounded poll: the publish is acked synchronously before the SDK writes
-	// the response, but poll rather than assert synchronously.
+	// --- Valid case (binary mode, Ce-* headers) ----------------------------------
+	// The publish contract is mode-independent: subject = type, envelope passed
+	// through with the payload.
+	binType := "io.cne.e2e.binary.v1"
+	binBody := `{"sensor":"temp-1","celsius":21.5}`
+	binHeaders := map[string]string{
+		"Ce-Specversion":     "1.0",
+		"Ce-Id":              "integration-test-event-2",
+		"Ce-Source":          "/test/integration",
+		"Ce-Type":            binType,
+		"Ce-Datacontenttype": "application/json",
+		"Content-Type":       "application/json",
+	}
+	resp, body = postEvent(binBody, binHeaders)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("binary event: got HTTP %d, want 200 (body: %s)", resp.StatusCode, body)
+	}
+	checkSuccess(body, "integration-test-event-2", binType)
+
+	// --- Valid case (structured mode, no payload) ---------------------------------
+	npType := "io.cne.e2e.nopayload.v1"
+	npBody := `{"specversion":"1.0","id":"integration-test-event-3","source":"/test/integration","type":"` + npType + `"}`
+	resp, body = postEvent(npBody, map[string]string{"Content-Type": "application/cloudevents+json"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("no-payload event: got HTTP %d, want 200 (body: %s)", resp.StatusCode, body)
+	}
+	checkSuccess(body, "integration-test-event-3", npType)
+
+	// Bounded poll: the publishes are acked synchronously before the handler
+	// writes the responses, but poll rather than assert synchronously.
 	deadline := time.Now().Add(5 * time.Second)
 	var base uint64
 	for {
 		msgs := streamMsgs()
-		if msgs >= 1 {
+		if msgs >= 3 {
 			base = msgs
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("EVENTS stream did not reach Messages >= 1 within 5s (Messages = %d)", msgs)
+			t.Fatalf("EVENTS stream did not reach Messages >= 3 within 5s (Messages = %d)", msgs)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	// Stronger check: fetch the message and verify subject + payload.
-	sub, err := pjs.PullSubscribe("com.example.test", "")
-	if err != nil {
-		t.Fatalf("PullSubscribe: %v", err)
-	}
-	fetched, err := sub.Fetch(1, nats.MaxWait(5*time.Second))
-	if err != nil {
-		t.Fatalf("Fetch: %v", err)
-	}
-	if len(fetched) != 1 {
-		t.Fatalf("expected 1 fetched message, got %d", len(fetched))
-	}
-	if fetched[0].Subject != "com.example.test" {
-		t.Errorf("fetched message subject = %q, want %q", fetched[0].Subject, "com.example.test")
-	}
-	if !strings.Contains(string(fetched[0].Data), "integration-test-event-1") {
-		t.Errorf("fetched payload missing event id, got: %s", fetched[0].Data)
-	}
+	// Stronger check: fetch each event from its type subject and verify the
+	// captured message — all three were captured through the io.cne.> wildcard.
+	fetchOne(eventType, "integration-test-event-1")
+	fetchOne(binType, "integration-test-event-2")
+	fetchOne(npType, "integration-test-event-3")
 
 	// --- Malformed cases --------------------------------------------------------
 	malformed := []struct {
-		name string
-		body string
+		name     string
+		body     string
+		wantCode string
 	}{
-		{"spec-invalid (missing specversion)", `{"id":"integration-test-event-2","source":"/test/integration","type":"com.example.test","data":{"foo":"bar"}}`},
-		{"invalid JSON", `{not valid json`},
+		{"spec-invalid (missing specversion)", `{"id":"integration-test-event-4","source":"/test/integration","type":"` + eventType + `","data":{"foo":"bar"}}`, "malformed_event"},
+		{"invalid JSON", `{not valid json`, "malformed_event"},
+		{"invalid type", `{"specversion":"1.0","id":"integration-test-event-5","source":"/test/integration","type":"bad"}`, "invalid_type"},
 	}
 	for _, m := range malformed {
-		resp := postEvent(m.body)
-		if resp.StatusCode < 400 || resp.StatusCode >= 500 {
-			t.Errorf("%s: got HTTP %d, want 4xx", m.name, resp.StatusCode)
+		resp, body := postEvent(m.body, map[string]string{"Content-Type": "application/cloudevents+json"})
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: got HTTP %d, want 400 (body: %s)", m.name, resp.StatusCode, body)
+			continue
+		}
+
+		var errBody struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(body), &errBody); err != nil {
+			t.Errorf("%s: error response is not the structured contract: %v (body: %s)", m.name, err, body)
+		} else if errBody.Error.Code != m.wantCode {
+			t.Errorf("%s: error code = %q, want %q", m.name, errBody.Error.Code, m.wantCode)
 		}
 
 		if msgs := streamMsgs(); msgs != base {

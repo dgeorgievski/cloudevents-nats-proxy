@@ -1,26 +1,104 @@
 package config
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
+	"reflect"
 	"testing"
 	"time"
 
-	cesqlparser "github.com/cloudevents/sdk-go/sql/v2/parser"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 )
 
-// prodConfigPath points at the checked-in production config so the test exercises
-// the real routing filters that init() parses at boot.
+// prodConfigPath points at the checked-in production config so the test
+// exercises the real file init() loads at boot.
 const prodConfigPath = "../../etc/config-prod.yaml"
 
-// TestConfigLoadsRoutingFilters verifies the production config file loads and that
-// every routing filter's CEL expression parses. init() parses each filter's Cel
-// with cesqlparser.Parse before boot, so this mirrors the production parsing path.
-func TestConfigLoadsRoutingFilters(t *testing.T) {
+// devConfigPath points at the checked-in development config so the test
+// exercises the real durations, stream/consumer fields that init() loads at
+// boot.
+const devConfigPath = "../../etc/config-dev.yaml"
+
+// TestConfigRemovedKeys verifies the legacy routing keys are gone from the
+// schema and that a config file still carrying them parses without error
+// (viper's Unmarshal is non-strict: unknown keys are ignored), while the
+// retained keys still load.
+func TestConfigRemovedKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+
+	// A config that deliberately carries every key issue #39 removed.
+	legacy := `
+server:
+  host: 0.0.0.0
+  port: 8080
+routing:
+  filters:
+    - name: legacy
+      target: CE_TYPE
+      cel: "type = 'legacy.type'"
+nats:
+  url: localhost
+  port: 4222
+  stream: LEGACY
+  consumer: LEGACY
+  clientDefaultName: legacy-proxy
+  streamsConfig:
+    - name: EVENTS
+      subjects:
+        - "io.cne.>"
+      storage: memory
+frontEnd:
+  timeZone: "EST"
+`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	v := viper.New()
+	v.SetConfigFile(path)
+	if err := v.ReadInConfig(); err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+
+	// Retained keys still load despite the legacy clutter.
+	if cfg.Server.Port != 8080 {
+		t.Errorf("expected Server.Port 8080, got %d", cfg.Server.Port)
+	}
+	if cfg.Nats.Url != "localhost" {
+		t.Errorf("expected Nats.Url localhost, got %q", cfg.Nats.Url)
+	}
+	if cfg.Nats.ClientDefaultName != "legacy-proxy" {
+		t.Errorf("expected Nats.ClientDefaultName legacy-proxy, got %q", cfg.Nats.ClientDefaultName)
+	}
+	if len(cfg.Nats.StreamsConfig) != 1 || cfg.Nats.StreamsConfig[0].Name != "EVENTS" {
+		t.Errorf("expected StreamsConfig[EVENTS] to load, got %+v", cfg.Nats.StreamsConfig)
+	}
+
+	// The removed keys have no home in the schema. The compiler already
+	// forbids cfg.Routing / cfg.Nats.Stream; reflection pins the
+	// struct-level removal so a regression cannot silently re-add them.
+	if _, ok := reflect.TypeOf(Config{}).FieldByName("Routing"); ok {
+		t.Error("Config must not have a Routing field")
+	}
+	natsType := reflect.TypeOf(Nats{})
+	for _, field := range []string{"Stream", "Consumer"} {
+		if _, ok := natsType.FieldByName(field); ok {
+			t.Errorf("Nats must not have a %s field", field)
+		}
+	}
+}
+
+// TestProdConfigLoads verifies the checked-in production sample loads through
+// the same viper->Config path init() uses: server settings, NATS endpoint and
+// the stream/consumer provisioning lists are all populated.
+func TestProdConfigLoads(t *testing.T) {
 	v := viper.New()
 	v.SetConfigFile(prodConfigPath)
 	if err := v.ReadInConfig(); err != nil {
@@ -32,30 +110,83 @@ func TestConfigLoadsRoutingFilters(t *testing.T) {
 		t.Fatalf("failed to unmarshal prod config: %v", err)
 	}
 
-	if len(cfg.Routing.Filters) == 0 {
-		t.Fatal("expected routing filters to load from config")
+	if cfg.Server.Port != 8080 {
+		t.Errorf("expected Server.Port 8080, got %d", cfg.Server.Port)
 	}
-
-	for _, f := range cfg.Routing.Filters {
-		if f.Name == "" || f.Target == "" || f.Cel == "" {
-			t.Errorf("filter %q has empty Name/Target/Cel", f.Name)
+	if cfg.Nats.Url == "" {
+		t.Error("expected nats.url to be set")
+	}
+	if len(cfg.Nats.StreamsConfig) == 0 {
+		t.Fatal("expected StreamsConfig to be populated")
+	}
+	for _, s := range cfg.Nats.StreamsConfig {
+		if len(s.Subjects) == 0 {
+			t.Errorf("stream %q has no subjects", s.Name)
 		}
-		if _, err := cesqlparser.Parse(f.Cel); err != nil {
-			t.Errorf("routing filter %q CEL %q failed to parse: %v", f.Name, f.Cel, err)
+	}
+	if len(cfg.Nats.ConsumersConfig) == 0 {
+		t.Fatal("expected ConsumersConfig to be populated")
+	}
+	for _, c := range cfg.Nats.ConsumersConfig {
+		if c.Stream == "" {
+			t.Errorf("consumer %q has no stream", c.Name)
 		}
 	}
 }
 
-// TestFilterRuleJSON verifies the routing filter struct tags round-trip through
-// JSON, matching the json tags used by viper's YAML unmarshalling.
-func TestFilterRuleJSON(t *testing.T) {
-	const src = `{"name":"t.tekton","target":"CE_TYPE","cel":"type = 't.tekton'"}`
-	var f FilterRule
-	if err := json.Unmarshal([]byte(src), &f); err != nil {
-		t.Fatalf("unmarshal failed: %v", err)
+// TestConfigUnmarshalDevFile verifies the dev config unmarshals into Config:
+// durations flow through viper -> mapstructure as time.Duration (highest-value
+// assertion), and the stream/consumer provisioning fields land in the right
+// places.
+func TestConfigUnmarshalDevFile(t *testing.T) {
+	v := viper.New()
+	v.SetConfigFile(devConfigPath)
+	if err := v.ReadInConfig(); err != nil {
+		t.Fatalf("failed to read dev config: %v", err)
 	}
-	if f.Name != "t.tekton" || f.Target != "CE_TYPE" || f.Cel != "type = 't.tekton'" {
-		t.Errorf("unexpected filter: %+v", f)
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("failed to unmarshal dev config: %v", err)
+	}
+
+	if cfg.Server.Port != 8080 {
+		t.Errorf("expected Server.Port 8080, got %d", cfg.Server.Port)
+	}
+
+	if cfg.Nats.DumpEvents == nil || !cfg.Nats.DumpEvents.PrintReqFields {
+		t.Errorf("expected Nats.DumpEvents.PrintReqFields true, got %+v", cfg.Nats.DumpEvents)
+	}
+
+	if len(cfg.Nats.StreamsConfig) == 0 {
+		t.Fatal("expected StreamsConfig to be populated")
+	}
+	s := cfg.Nats.StreamsConfig[0]
+	if s.MaxAge != 12*time.Hour {
+		t.Errorf("expected StreamsConfig[0].MaxAge 12h, got %v", s.MaxAge)
+	}
+	if s.Storage != "memory" {
+		t.Errorf("expected StreamsConfig[0].Storage memory, got %q", s.Storage)
+	}
+	if len(s.Subjects) == 0 {
+		t.Error("expected StreamsConfig[0].Subjects to be populated")
+	}
+
+	if len(cfg.Nats.ConsumersConfig) == 0 {
+		t.Fatal("expected ConsumersConfig to be populated")
+	}
+	c := cfg.Nats.ConsumersConfig[0]
+	if c.AckWait != 5*time.Second {
+		t.Errorf("expected ConsumersConfig[0].AckWait 5s, got %v", c.AckWait)
+	}
+	if c.Heartbeat != 300*time.Second {
+		t.Errorf("expected ConsumersConfig[0].Heartbeat 300s, got %v", c.Heartbeat)
+	}
+	if c.ReplayPolicy != "instant" {
+		t.Errorf("expected ConsumersConfig[0].ReplayPolicy instant, got %q", c.ReplayPolicy)
+	}
+	if c.Stream == "" {
+		t.Error("expected ConsumersConfig[0].Stream to reference a provisioned stream")
 	}
 }
 
@@ -92,107 +223,6 @@ func TestServerShutdownTimeoutFromEnv(t *testing.T) {
 	}
 	if cfg.Server.ShutdownTimeout != 3*time.Second {
 		t.Fatalf("expected ShutdownTimeout 3s from env, got %v", cfg.Server.ShutdownTimeout)
-	}
-}
-
-// devConfigPath points at the checked-in development config so the test
-// exercises the real durations, stream/consumer fields and placement that
-// init() loads at boot.
-const devConfigPath = "../../etc/config-dev.yaml"
-
-// TestConfigUnmarshalDevFile verifies the dev config unmarshals into Config:
-// durations flow through viper -> mapstructure as time.Duration (highest-value
-// assertion), and placement/stream/consumer fields land in the right places.
-func TestConfigUnmarshalDevFile(t *testing.T) {
-	v := viper.New()
-	v.SetConfigFile(devConfigPath)
-	if err := v.ReadInConfig(); err != nil {
-		t.Fatalf("failed to read dev config: %v", err)
-	}
-
-	var cfg Config
-	if err := v.Unmarshal(&cfg); err != nil {
-		t.Fatalf("failed to unmarshal dev config: %v", err)
-	}
-
-	if cfg.Server.Port != 8080 {
-		t.Errorf("expected Server.Port 8080, got %d", cfg.Server.Port)
-	}
-
-	if len(cfg.Routing.Filters) != 4 {
-		t.Fatalf("expected 4 routing filters, got %d", len(cfg.Routing.Filters))
-	}
-	if cfg.Routing.Filters[0].Name != "healthcat.tekton" {
-		t.Errorf("expected first filter name healthcat.tekton, got %q", cfg.Routing.Filters[0].Name)
-	}
-
-	if cfg.Nats.Stream != "TEKTON" {
-		t.Errorf("expected Nats.Stream TEKTON, got %q", cfg.Nats.Stream)
-	}
-
-	if cfg.Nats.DumpEvents == nil || !cfg.Nats.DumpEvents.PrintReqFields {
-		t.Errorf("expected Nats.DumpEvents.PrintReqFields true, got %+v", cfg.Nats.DumpEvents)
-	}
-
-	if len(cfg.Nats.StreamsConfig) == 0 {
-		t.Fatal("expected StreamsConfig to be populated")
-	}
-	s := cfg.Nats.StreamsConfig[0]
-	if s.MaxAge != 12*time.Hour {
-		t.Errorf("expected StreamsConfig[0].MaxAge 12h, got %v", s.MaxAge)
-	}
-	if s.Storage != "memory" {
-		t.Errorf("expected StreamsConfig[0].Storage memory, got %q", s.Storage)
-	}
-	if s.Placement == nil {
-		t.Error("expected StreamsConfig[0].Placement to be populated")
-	}
-
-	if len(cfg.Nats.ConsumersConfig) == 0 {
-		t.Fatal("expected ConsumersConfig to be populated")
-	}
-	c := cfg.Nats.ConsumersConfig[0]
-	if c.AckWait != 5*time.Second {
-		t.Errorf("expected ConsumersConfig[0].AckWait 5s, got %v", c.AckWait)
-	}
-	if c.Heartbeat != 300*time.Second {
-		t.Errorf("expected ConsumersConfig[0].Heartbeat 300s, got %v", c.Heartbeat)
-	}
-	if c.ReplayPolicy != "instant" {
-		t.Errorf("expected ConsumersConfig[0].ReplayPolicy instant, got %q", c.ReplayPolicy)
-	}
-}
-
-// TestDevConfigFilterInvariants verifies the checked-in dev sample loads through
-// the same viper->Config path init() uses (fresh instance; init() is not
-// callable from a test) and pins the invariants issue #18 cares about:
-// unique filter names and targets without stray trailing slashes.
-func TestDevConfigFilterInvariants(t *testing.T) {
-	v := viper.New()
-	v.SetConfigFile(devConfigPath) // "../../etc/config-dev.yaml", already defined
-	if err := v.ReadInConfig(); err != nil {
-		t.Fatalf("failed to read dev config: %v", err)
-	}
-	var cfg Config
-	if err := v.Unmarshal(&cfg); err != nil {
-		t.Fatalf("failed to unmarshal dev config: %v", err)
-	}
-
-	seen := map[string]bool{}
-	for _, f := range cfg.Routing.Filters {
-		if f.Name == "" || f.Target == "" || f.Cel == "" {
-			t.Errorf("filter %+v has empty Name/Target/Cel", f)
-		}
-		if seen[f.Name] {
-			t.Errorf("duplicate routing filter name %q", f.Name)
-		}
-		seen[f.Name] = true
-		if strings.HasSuffix(f.Target, "/") {
-			t.Errorf("filter %q target %q has a stray trailing slash", f.Name, f.Target)
-		}
-		if _, err := cesqlparser.Parse(f.Cel); err != nil { // mirrors boot path parseRoutingFilters
-			t.Errorf("filter %q CEL %q failed to parse: %v", f.Name, f.Cel, err)
-		}
 	}
 }
 

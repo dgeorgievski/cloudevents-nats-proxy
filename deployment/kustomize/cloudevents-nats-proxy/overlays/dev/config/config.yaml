@@ -6,41 +6,17 @@ server:
   # info | debug | warn | error | fatal | panic | disabled | trace
   logLevel: debug 
 
-routing:
-  filters:
-    - name: healthcat.tekton
-      target: CE_TYPE
-      cel: "left(type, 16) = 'healthcat.tekton'"
-
-    - name: healthcat.argocd
-      target: CE_TYPE
-      cel: "left(type, 16) = 'healthcat.argocd'"
-
-    - name: casa.3bt.test
-      target: CE_TYPE
-      cel: "left(type, 13) = 'casa.3bt.test'"
-
-    - name: axyom.core.test.smf.tmc
-      target: CE_TYPE
-      cel: "left(type, 23) = 'axyom.core.test.smf.tmc'"  
-
-    # TestManager cron  jobs
-    - name: axyom.core.test.smf.tm.cron.v1
-      target: CE_TYPE
-      cel: "type = 'axyom.core.test.smf.tm.cron.v1'"
-
 nats:
   url: nats.cloudevents-nats-proxy-dev.svc.cluster.local
   port: 4222
-  stream: TEKTON
   clientDefaultName: cloudevents-nats-proxy # in case HOSTNAME ENV var is not set
   dumpEvents: 
     printReqFields: false # print type and source fields only
   streamsConfig:
-  - name: TEKTON
-    description: "Tekton events stream"
+  - name: EVENTS
+    description: "CNE events stream"
     subjects:
-      - "TEKTON.>"
+      - "io.cne.>"
     retention: limits
     discard: old   
     maxConsumers: -1 # unlimited
@@ -50,7 +26,6 @@ nats:
     maxMsgsPerSubject: -1    
     maxMsgSize: -1
     storage: memory
-    replicas: 1
     noAck: false
     duplicates: 1h
     denyDelete: false
@@ -60,11 +35,10 @@ nats:
 
   consumersConfig:
   - name: EVENTS
-    stream: TEKTON
-    description: "Tekton CI/CD CloudEvents filter"
-    filterSubject: "TEKTON.dev.tekton.event.*.*.v1"
-    deliverSubject:  events.TEKTON
-    deliverGroup: 5g-core   
+    stream: EVENTS
+    description: "CNE events filter"
+    filterSubject: "io.cne.>"
+    deliverSubject:  events.cne
     deliverPolicy: all
     ackPolicy: explicit
     ackWait: 5s
@@ -75,10 +49,6 @@ nats:
     maxAckPending: 100
     sampleFrequency: "100" # percentage
 
-frontEnd:
-  timeZone: "EST"
-
 notify:
   appName: cloudevents-nats-proxy
   errURL: http://healthcat-events/api/v1/errnotify
-  
