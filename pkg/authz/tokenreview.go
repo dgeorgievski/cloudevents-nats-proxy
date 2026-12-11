@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -41,8 +42,13 @@ type TokenReviewerOptions struct {
 	// https://10.0.0.1:443 or https://kubernetes.default.svc).
 	APIURL string
 	// ClientToken is the proxy's own auto-mounted ServiceAccount token, sent
-	// as the bearer credential of the TokenReview call.
+	// as the bearer credential of the TokenReview call. It seeds the bearer
+	// until the first refresh from ClientTokenPath.
 	ClientToken string
+	// ClientTokenPath is the projected ServiceAccount token file. When set,
+	// the bearer is re-read from this path on every cache-miss verification
+	// so kubelet's ~hourly rotation is picked up without a pod restart.
+	ClientTokenPath string
 	// CACertPEM is the cluster CA bundle for the API server TLS
 	// verification; empty falls back to the system pool.
 	CACertPEM []byte
@@ -71,6 +77,13 @@ type TokenReviewer struct {
 	cacheTTL    time.Duration
 	httpClient  *http.Client
 	cache       tokenCache
+
+	// clientTokenMu guards clientToken, which is refreshed from
+	// clientTokenPath on every cache-miss verification.
+	clientTokenMu sync.Mutex
+	// clientTokenPath is the projected ServiceAccount token file; empty
+	// disables reload and pins clientToken for the process lifetime.
+	clientTokenPath string
 }
 
 // NewTokenReviewer builds a TokenReviewer from the given options, applying the
@@ -102,12 +115,13 @@ func NewTokenReviewer(opts TokenReviewerOptions) (*TokenReviewer, error) {
 	}
 
 	return &TokenReviewer{
-		apiURL:      strings.TrimRight(opts.APIURL, "/"),
-		clientToken: opts.ClientToken,
-		audience:    opts.Audience,
-		timeout:     opts.Timeout,
-		cacheTTL:    opts.CacheTTL,
-		httpClient:  &http.Client{Transport: transport},
+		apiURL:          strings.TrimRight(opts.APIURL, "/"),
+		clientToken:     opts.ClientToken,
+		clientTokenPath: opts.ClientTokenPath,
+		audience:        opts.Audience,
+		timeout:         opts.Timeout,
+		cacheTTL:        opts.CacheTTL,
+		httpClient:      &http.Client{Transport: transport},
 		cache: tokenCache{
 			entries:    map[string]cacheEntry{},
 			maxEntries: opts.CacheMaxEntries,
@@ -115,8 +129,40 @@ func NewTokenReviewer(opts TokenReviewerOptions) (*TokenReviewer, error) {
 	}, nil
 }
 
+// refreshClientToken re-reads the projected ServiceAccount token from
+// clientTokenPath (no-op when the path is unset). Kubelet rotates the
+// projected token roughly hourly; a reviewer that kept the boot-time token
+// forever would 401 every TokenReview call after the first rotation. A failed
+// or empty re-read keeps the last known token — the API response surfaces a
+// truly broken credential.
+func (r *TokenReviewer) refreshClientToken() {
+	if r.clientTokenPath == "" {
+		return
+	}
+	data, err := os.ReadFile(r.clientTokenPath)
+	if err != nil {
+		return
+	}
+	token := strings.TrimSpace(string(data))
+	if token == "" {
+		return
+	}
+	r.clientTokenMu.Lock()
+	r.clientToken = token
+	r.clientTokenMu.Unlock()
+}
+
+// bearer returns the current proxy-side bearer credential.
+func (r *TokenReviewer) bearer() string {
+	r.clientTokenMu.Lock()
+	defer r.clientTokenMu.Unlock()
+	return r.clientToken
+}
+
 // Verify attests the presented token via the TokenReview API. A cached
 // positive result short-circuits the API call; failures are never cached.
+// Cache misses re-read the proxy's own ServiceAccount token so kubelet's
+// ~hourly rotation is picked up without a pod restart.
 func (r *TokenReviewer) Verify(ctx context.Context, token string) (*Principal, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("%w: missing credential", ErrInvalidToken)
@@ -165,6 +211,8 @@ type tokenReviewResponse struct {
 // are ErrUnavailable (fail-closed); an explicit authenticated:false is
 // ErrInvalidToken.
 func (r *TokenReviewer) tokenReview(ctx context.Context, token string) (*Principal, error) {
+	r.refreshClientToken()
+
 	body, err := json.Marshal(tokenReviewRequest{
 		APIVersion: "authentication.k8s.io/v1",
 		Kind:       "TokenReview",
@@ -185,8 +233,8 @@ func (r *TokenReviewer) tokenReview(ctx context.Context, token string) (*Princip
 		return nil, fmt.Errorf("%w: build TokenReview request: %v", ErrUnavailable, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if r.clientToken != "" {
-		req.Header.Set("Authorization", "Bearer "+r.clientToken)
+	if bearer := r.bearer(); bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 
 	resp, err := r.httpClient.Do(req)
@@ -194,6 +242,13 @@ func (r *TokenReviewer) tokenReview(ctx context.Context, token string) (*Princip
 		return nil, fmt.Errorf("%w: TokenReview API call failed: %v", ErrUnavailable, err)
 	}
 	defer resp.Body.Close()
+
+	// The producer token rides in the request body and yields
+	// authenticated:false when it is bad; a 401/403 on the call itself is
+	// about the CALLER — the proxy's own ServiceAccount credential.
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("%w: TokenReview API rejected the proxy's own ServiceAccount credential (HTTP %d): the in-cluster token may be missing, expired, or rejected", ErrUnavailable, resp.StatusCode)
+	}
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {

@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -353,5 +356,63 @@ func TestTokenExpiry(t *testing.T) {
 	// JWT-shaped but undecodable payload.
 	if _, ok := tokenExpiry("a.!!!not-base64!!!.c"); ok {
 		t.Error("tokenExpiry(garbage payload) = ok, want false")
+	}
+}
+
+// --- Proxy-side credential (F1: rotation triage) -----------------------------------
+
+// TestTokenReviewerClientTokenRotatesFromPath pins the rotation fix: the
+// bearer is re-read from ClientTokenPath on every cache-miss verification,
+// so a kubelet-rotated projected token is picked up without a pod restart.
+func TestTokenReviewerClientTokenRotatesFromPath(t *testing.T) {
+	api := newFakeTokenReviewServer(t)
+
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenPath, []byte("boot-token"), 0o600); err != nil {
+		t.Fatalf("seed token file: %v", err)
+	}
+
+	r := newTestReviewer(t, api.server.URL, func(o *TokenReviewerOptions) {
+		o.ClientToken = "boot-token"
+		o.ClientTokenPath = tokenPath
+	})
+
+	ctx := context.Background()
+	if _, err := r.Verify(ctx, "producer-token-one"); err != nil {
+		t.Fatalf("first Verify: %v", err)
+	}
+	if api.lastAuthz != "Bearer boot-token" {
+		t.Fatalf("first call bearer = %q, want %q", api.lastAuthz, "Bearer boot-token")
+	}
+
+	// kubelet rotates the projected token; the next cache miss must ride the
+	// NEW bearer.
+	if err := os.WriteFile(tokenPath, []byte("rotated-token"), 0o600); err != nil {
+		t.Fatalf("rotate token file: %v", err)
+	}
+	if _, err := r.Verify(ctx, "producer-token-two"); err != nil {
+		t.Fatalf("second Verify: %v", err)
+	}
+	if api.lastAuthz != "Bearer rotated-token" {
+		t.Fatalf("second call bearer = %q, want %q", api.lastAuthz, "Bearer rotated-token")
+	}
+}
+
+// TestTokenReviewerOwnCredentialRejected pins the triage contract: the
+// producer token rides in the request body and yields authenticated:false,
+// so a 401/403 on the call itself is about the CALLER — the proxy's own
+// ServiceAccount credential — and the error message says so explicitly.
+func TestTokenReviewerOwnCredentialRejected(t *testing.T) {
+	api := newFakeTokenReviewServer(t)
+	api.status = http.StatusUnauthorized
+	r := newTestReviewer(t, api.server.URL, nil)
+
+	_, err := r.Verify(context.Background(), "producer-token")
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Verify with HTTP 401 = %v, want ErrUnavailable", err)
+	}
+	if !strings.Contains(err.Error(), "ServiceAccount") {
+		t.Errorf("error %q does not name the proxy's own ServiceAccount credential", err)
 	}
 }

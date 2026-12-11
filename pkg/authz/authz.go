@@ -70,7 +70,11 @@ const (
 // verifier. It is a no-op when authorization.enabled is false. When enabled
 // it derives the TokenReviewer options from config.Conf.Authorization plus
 // the in-cluster defaults; a missing in-cluster credential is an error, so
-// main() fails startup instead of silently 503-ing every request.
+// main() fails startup instead of silently 503-ing every request. The boot
+// time read is the fail-fast check; the reviewer additionally re-reads the
+// projected token on every cache-miss verification, because kubelet rotates
+// it (~hourly) and a frozen boot-time bearer would 401 every TokenReview
+// call after the first rotation.
 func Setup() error {
 	if !config.Conf.Authorization.Enabled {
 		log.Info().Msg("Producer identity and grant enforcement disabled")
@@ -84,6 +88,7 @@ func Setup() error {
 	opts := TokenReviewerOptions{
 		APIURL:          tokenReviewAPIURL(),
 		ClientToken:     "",
+		ClientTokenPath: inClusterTokenPath,
 		CACertPEM:       nil,
 		Audience:        config.Conf.Authorization.TokenReview.Audience,
 		Timeout:         config.Conf.Authorization.TokenReview.Timeout,
