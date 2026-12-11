@@ -13,10 +13,11 @@ import (
 )
 
 type Config struct {
-	Server  Server
-	Nats    Nats
-	Notify  Notify
-	Metrics Metrics
+	Server        Server
+	Nats          Nats
+	Notify        Notify
+	Metrics       Metrics
+	Authorization Authorization // NEW (issue #40)
 }
 
 type Server struct {
@@ -107,6 +108,37 @@ type Metrics struct {
 	Enabled bool `json:"enabled"`
 }
 
+// Authorization controls producer identity verification and grant enforcement
+// on POST /api/v1/event. Enabled defaults to true (pflag): with enforcement
+// on, every ingest request must present a Kubernetes service-account token
+// that resolves via the TokenReview API to a principal whose grants cover the
+// event's source and type. Enabled=false disables identity and grant checks
+// (dev/cluster-less use only); the route-coverage gate keeps running.
+type Authorization struct {
+	Enabled     bool            `json:"enabled"`
+	TokenReview TokenReview     `json:"tokenReview"`
+	Producers   []ProducerGrant `json:"producers"`
+}
+
+// TokenReview tunes the Kubernetes TokenReview verifier.
+type TokenReview struct {
+	Audience        string        `json:"audience"`        // default "cloudevents-nats-proxy"
+	Timeout         time.Duration `json:"timeout"`         // default 5s
+	CacheTTL        time.Duration `json:"cacheTTL"`        // default 5m, capped by token exp
+	CacheMaxEntries int           `json:"cacheMaxEntries"` // default 1024
+}
+
+// ProducerGrant ties scopes to the verified principal(s) of one producer.
+// A principal matches every entry whose ServiceAccounts list contains its
+// username; grants across matching entries are UNIONED.
+type ProducerGrant struct {
+	Name            string   `json:"name"`            // human label for logs
+	ServiceAccounts []string `json:"serviceAccounts"` // exact principal usernames
+	Sources         []string `json:"sources"`         // source scopes ("/"-separated)
+	TypeNamespaces  []string `json:"typeNamespaces"`  // first-party namespaces (".":-separated)
+	ExternalTypes   []string `json:"externalTypes"`   // explicitly mapped external types (exact)
+}
+
 type Notify struct {
 	AppName             string        `json:"appName"`
 	ErrURL              string        `json:"errUrl"`
@@ -159,6 +191,7 @@ func init() {
 	pflag.String("server.logLevel", "debug", "Set global log level - info | debug. Default: debug")
 	pflag.Duration("server.shutdownTimeout", 10*time.Second, "Graceful shutdown timeout for HTTP server stop and NATS drain. Default: 10s")
 	pflag.Bool("metrics.enabled", true, "Expose Prometheus /metrics endpoint. Default: true")
+	pflag.Bool("authorization.enabled", true, "Enforce producer identity and grant checks on POST /api/v1/event. Default: true")
 
 	pflag.Parse()
 	viper.BindPFlags(pflag.CommandLine)

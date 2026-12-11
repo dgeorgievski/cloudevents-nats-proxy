@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
 	tknats "github.com/dgeorgievski/cloudevents-nats-proxy/pkg/nats"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog"
@@ -57,6 +58,19 @@ func failProcessEvent(t *testing.T, err error) {
 	old := processEvent
 	processEvent = func(cloudevents.Event) error { return err }
 	t.Cleanup(func() { processEvent = old })
+}
+
+// disableAuthorization snapshots config.Conf.Authorization.Enabled and turns
+// producer identity enforcement off. The authorization.enabled pflag defaults
+// to true, so every test binary loads it enabled; the pre-authz contract
+// tests here exercise the routing/publish path, not the identity gates (the
+// gates themselves are covered by receive_authz_test.go).
+func disableAuthorization(t *testing.T) {
+	t.Helper()
+
+	saved := config.Conf.Authorization.Enabled
+	config.Conf.Authorization.Enabled = false
+	t.Cleanup(func() { config.Conf.Authorization.Enabled = saved })
 }
 
 // errorResponse is the decoded structured error contract
@@ -134,6 +148,8 @@ const validStructuredEvent = `{"specversion":"1.0","id":"550e8400-e29b-41d4-a716
 // TestTypeValidation_Valid pins the accepted side of the CNE type grammar:
 // at least four dot-separated tokens, last token v<positive-major>.
 func TestTypeValidation_Valid(t *testing.T) {
+	disableAuthorization(t)
+
 	for _, tc := range []string{
 		"io.cne.k8s.deployment-state.v1",
 		"io.cne.testing.result.v1",
@@ -152,6 +168,8 @@ func TestTypeValidation_Valid(t *testing.T) {
 // TestTypeValidation_Invalid pins the rejected side: too few tokens, zero
 // major, non-numeric or uppercase version tokens, empty type.
 func TestTypeValidation_Invalid(t *testing.T) {
+	disableAuthorization(t)
+
 	for _, tc := range []string{
 		"foo",                  // single token
 		"io.cne.v1",            // too few tokens
@@ -171,6 +189,8 @@ func TestTypeValidation_Invalid(t *testing.T) {
 // TestEventsHandler_InvalidType verifies an invalid type is rejected at the
 // HTTP layer with 400 invalid_type and never reaches the publish path.
 func TestEventsHandler_InvalidType(t *testing.T) {
+	disableAuthorization(t)
+
 	r, _ := newTestEngine()
 	got := captureEvents(t)
 
@@ -189,6 +209,8 @@ func TestEventsHandler_InvalidType(t *testing.T) {
 // payload -> 200 with the correct data.id and data.subject, and the full
 // envelope carried through to the publish path.
 func TestStructuredMode_JSON(t *testing.T) {
+	disableAuthorization(t)
+
 	r, _ := newTestEngine()
 	got := captureEvents(t)
 
@@ -216,6 +238,8 @@ func TestStructuredMode_JSON(t *testing.T) {
 // TestBinaryMode_JSON is worked example 7.2: binary mode (Ce-* headers) with
 // a JSON payload -> 200, attributes and payload passed through.
 func TestBinaryMode_JSON(t *testing.T) {
+	disableAuthorization(t)
+
 	r, _ := newTestEngine()
 	got := captureEvents(t)
 
@@ -256,6 +280,8 @@ func TestBinaryMode_JSON(t *testing.T) {
 // binary binding: without Ce-Datacontenttype, the Content-Type header itself
 // is the datacontenttype carrier.
 func TestBinaryMode_ContentTypeCarriesDataContentType(t *testing.T) {
+	disableAuthorization(t)
+
 	r, _ := newTestEngine()
 	got := captureEvents(t)
 
@@ -287,6 +313,8 @@ func TestBinaryMode_ContentTypeCarriesDataContentType(t *testing.T) {
 // TestBinaryMode_Binary is worked example 7.4: binary mode with an
 // application/octet-stream payload -> 200, raw bytes passed through unchanged.
 func TestBinaryMode_Binary(t *testing.T) {
+	disableAuthorization(t)
+
 	r, _ := newTestEngine()
 	got := captureEvents(t)
 
@@ -319,6 +347,8 @@ func TestBinaryMode_Binary(t *testing.T) {
 // TestNoPayload is worked example 7.3: a structured event without a data
 // field is a valid no-payload event -> 200.
 func TestNoPayload(t *testing.T) {
+	disableAuthorization(t)
+
 	r, _ := newTestEngine()
 	got := captureEvents(t)
 
@@ -343,6 +373,8 @@ func TestNoPayload(t *testing.T) {
 // all answer 400 malformed_event, never reach the publish path, and leave the
 // server healthy.
 func TestMalformedEvent(t *testing.T) {
+	disableAuthorization(t)
+
 	const goodAttrs = `"id":"x","source":"/s","type":"io.cne.a.b.c.v1"`
 
 	cases := []struct {
@@ -400,6 +432,8 @@ func TestMalformedEvent(t *testing.T) {
 // Error level with a request id and — when the body is parseable JSON — the
 // event id, so operators can correlate the failed event.
 func TestEventsHandler_LogsRejections(t *testing.T) {
+	disableAuthorization(t)
+
 	r, logBuf := newTestEngine()
 
 	body := `{"type":"io.cne.a.b.c.v1","data":{"foo":"bar"},"id":"evt-9"}`
@@ -423,6 +457,8 @@ func TestEventsHandler_LogsRejections(t *testing.T) {
 // body_too_large before being buffered, logged at Warn with the applied limit,
 // and never reaches the publish path. The server must stay up.
 func TestBodyTooLarge(t *testing.T) {
+	disableAuthorization(t)
+
 	r, logBuf := newTestEngine()
 	got := captureEvents(t)
 
@@ -458,6 +494,8 @@ func (errBody) Close() error             { return nil }
 // TestUnreadableBody verifies a body that cannot be read answers 400
 // unreadable_body and never reaches the publish path.
 func TestUnreadableBody(t *testing.T) {
+	disableAuthorization(t)
+
 	r, _ := newTestEngine()
 	got := captureEvents(t)
 
@@ -477,6 +515,8 @@ func TestUnreadableBody(t *testing.T) {
 // TestNatsPublishFailed verifies a NATS publish failure answers 500
 // nats_publish_failed in the structured error format.
 func TestNatsPublishFailed(t *testing.T) {
+	disableAuthorization(t)
+
 	r, _ := newTestEngine()
 	failProcessEvent(t, fmt.Errorf("%w: stream not found", tknats.ErrNatsPublish))
 
@@ -489,6 +529,8 @@ func TestNatsPublishFailed(t *testing.T) {
 // unreachable — the default in unit tests — and verifies a valid event answers
 // 500 nats_publish_failed rather than a false success.
 func TestNatsPublishFailedRealPath(t *testing.T) {
+	disableAuthorization(t)
+
 	r, _ := newTestEngine()
 
 	w := postEvent(r, []byte(validStructuredEvent), map[string]string{"Content-Type": "application/cloudevents+json"})
@@ -499,6 +541,8 @@ func TestNatsPublishFailedRealPath(t *testing.T) {
 // TestInternalError verifies a non-NATS publish-path failure answers 500
 // internal_error in the structured error format.
 func TestInternalError(t *testing.T) {
+	disableAuthorization(t)
+
 	r, _ := newTestEngine()
 	failProcessEvent(t, errors.New("encode boom"))
 
@@ -514,6 +558,8 @@ func TestInternalError(t *testing.T) {
 // never dereferenced — a dataschema pointing at an internal/metadata URL must
 // not trigger any outbound request.
 func TestDataschemaNotFetched(t *testing.T) {
+	disableAuthorization(t)
+
 	var hits int32
 	schemaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)

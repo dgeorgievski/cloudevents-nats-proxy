@@ -15,6 +15,8 @@ import (
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/cloudevents/sdk-go/v2/binding"
 	thttp "github.com/cloudevents/sdk-go/v2/protocol/http"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/authz"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/logger"
 	tknats "github.com/dgeorgievski/cloudevents-nats-proxy/pkg/nats"
 	"github.com/gin-gonic/gin"
@@ -35,12 +37,16 @@ const maxRequestBodyBytes = 1 << 20 // 1 MiB
 // Error codes of the structured HTTP error contract
 // ({"error":{"code":"<code>","message":"<message>"}}).
 const (
-	codeMalformedEvent    = "malformed_event"
-	codeInvalidType       = "invalid_type"
-	codeUnreadableBody    = "unreadable_body"
-	codeBodyTooLarge      = "body_too_large"
-	codeNatsPublishFailed = "nats_publish_failed"
-	codeInternalError     = "internal_error"
+	codeMalformedEvent      = "malformed_event"
+	codeInvalidType         = "invalid_type"
+	codeUnreadableBody      = "unreadable_body"
+	codeBodyTooLarge        = "body_too_large"
+	codeNatsPublishFailed   = "nats_publish_failed"
+	codeInternalError       = "internal_error"
+	codeUnauthenticated     = "unauthenticated"
+	codeForbidden           = "forbidden"
+	codeNoRoute             = "no_route"
+	codeIdentityUnavailable = "identity_unavailable"
 )
 
 // versionTokenRe matches the CNE type version anchor: the last
@@ -53,19 +59,72 @@ var versionTokenRe = regexp.MustCompile(`^v[1-9][0-9]*$`)
 // tests can exercise the handler without a live NATS connection.
 var processEvent = tknats.ProcessEvent
 
+// authenticate and authorizeEvent are the seams through which EventsHandler
+// performs producer identity verification and grant enforcement (issue #40).
+// They are variables so tests can exercise the handler without a live
+// Kubernetes API server, mirroring the processEvent seam.
+var authenticate = authz.Authenticate
+var authorizeEvent = authz.AuthorizeEvent
+
 // EventsHandler implements the CNE ingestion contract: it accepts CloudEvents
 // 1.0 in both structured mode (application/cloudevents+json) and binary mode
 // (Ce-* headers), validates the required attributes and the CNE type grammar,
-// publishes to NATS with subject = event type, and answers with the structured
-// JSON contract: 200 {"data":{"id","subject"}} on success, and
-// {"error":{"code","message"}} with 4xx/5xx status on failure. The dataschema
-// attribute is treated as an opaque identifier and never dereferenced
-// (anti-SSRF). Rejected requests are logged at Error level; a bad request is a
-// client error, not a process-terminating one, so the server stays up after
-// any malformed input.
+// enforces producer identity and grants (issue #40, when
+// authorization.enabled), gates on stream route coverage, publishes to NATS
+// with subject = event type, and answers with the structured JSON contract:
+// 200 {"data":{"id","subject"}} on success, and
+// {"error":{"code","message"}} with 4xx/5xx status on failure. The gates run
+// strictly before the publish path — a rejected request never touches NATS.
+// The dataschema attribute is treated as an opaque identifier and never
+// dereferenced (anti-SSRF). Rejected requests are logged at Error level; a
+// bad request is a client error, not a process-terminating one, so the server
+// stays up after any malformed input.
 func EventsHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		rid := newRequestID()
+
+		// Gate 1 — producer identity (issue #40): when enforcement is on, the
+		// request must present a bearer credential that verifies via the
+		// configured Verifier. This runs BEFORE the body cap / GetRawData, so
+		// unauthenticated requests are rejected without buffering up to 1 MiB.
+		var principal *authz.Principal
+		if config.Conf.Authorization.Enabled {
+			token := bearerToken(c.Request)
+			if token == "" {
+				log.Error().
+					Str("request_id", rid).
+					Msg("Rejected request with missing bearer credential")
+
+				writeError(c, http.StatusUnauthorized, codeUnauthenticated, "missing bearer token")
+				return
+			}
+
+			p, err := authenticate(c.Request.Context(), token)
+			if err != nil {
+				if errors.Is(err, authz.ErrUnavailable) {
+					log.Error().
+						Err(err).
+						Str("request_id", rid).
+						Msg("Identity verification unavailable, rejecting request")
+
+					writeError(c, http.StatusServiceUnavailable, codeIdentityUnavailable,
+						"identity verification is unavailable")
+					return
+				}
+
+				// Any other verification failure is a credential rejection —
+				// fail closed. The token value is never logged.
+				log.Error().
+					Err(err).
+					Str("request_id", rid).
+					Msg("Rejected request with invalid bearer credential")
+
+				writeError(c, http.StatusUnauthorized, codeUnauthenticated, "invalid bearer token")
+				return
+			}
+
+			principal = p
+		}
 
 		// Bound the request body before buffering it: a payload larger than
 		// maxRequestBodyBytes is rejected (HTTP 413) before its full contents
@@ -115,6 +174,35 @@ func EventsHandler() gin.HandlerFunc {
 			return
 		}
 
+		// Gate 3 — grants (issue #40): the verified principal's grants must
+		// cover the event's source and type. Runs BEFORE routing (an
+		// unauthorized producer must not learn routing information) and
+		// strictly before the publish path (JetStream is untouched by
+		// rejections).
+		if config.Conf.Authorization.Enabled {
+			if err := authorizeEvent(principal, event.Source(), event.Type()); err != nil {
+				logEvent(rid, body, err).
+					Str("principal", principal.Username).
+					Msg("Rejected event outside producer grants")
+
+				writeError(c, http.StatusForbidden, codeForbidden, err.Error())
+				return
+			}
+		}
+
+		// Gate 4 — route coverage: a valid, authorized event whose type no
+		// configured stream covers answers 422 no_route instead of surfacing
+		// as an indistinct 500 publish failure. Runs even when authorization
+		// is disabled — it is a contract outcome, not a security gate.
+		if !tknats.RouteKnown(event.Type()) {
+			logEvent(rid, body, fmt.Errorf("no configured stream covers event type %q", event.Type())).
+				Msg("Rejected event with no configured route")
+
+			writeError(c, http.StatusUnprocessableEntity, codeNoRoute,
+				"no configured stream covers the event type")
+			return
+		}
+
 		// Deterministic routing: ProcessEvent publishes to subject = event
 		// type. NATS-side failures surface as 500 nats_publish_failed; any
 		// other failure is internal.
@@ -148,6 +236,24 @@ func EventsHandler() gin.HandlerFunc {
 			},
 		})
 	}
+}
+
+// bearerToken extracts the bearer token from the request's Authorization
+// header. It returns "" when the header is absent or not a Bearer credential
+// (the scheme match is case-insensitive per RFC 7235); "" maps to 401 like
+// any invalid credential.
+func bearerToken(req *http.Request) string {
+	h := req.Header.Get("Authorization")
+	if h == "" {
+		return ""
+	}
+
+	scheme, token, found := strings.Cut(h, " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") {
+		return ""
+	}
+
+	return strings.TrimSpace(token)
 }
 
 // decodeEvent parses the request into a CloudEvent with the SDK's HTTP

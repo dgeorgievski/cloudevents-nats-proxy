@@ -11,6 +11,7 @@ import (
 	"time"
 
 	apiv1 "github.com/dgeorgievski/cloudevents-nats-proxy/pkg/api/v1"
+	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/authz"
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/logger"
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/metrics"
@@ -107,6 +108,14 @@ func trackInFlight(next gin.HandlerFunc) gin.HandlerFunc {
 }
 
 func main() {
+
+	// Producer identity and grant enforcement (issue #40): validate the
+	// authorization configuration and install the TokenReview verifier. A
+	// failure here is fatal — better dead than silently 503-ing every
+	// ingest request. No-op when authorization.enabled is false.
+	if err := authz.Setup(); err != nil {
+		log.Fatal().Err(err).Msg("Failed to set up producer authorization")
+	}
 
 	r := newRouter()
 
