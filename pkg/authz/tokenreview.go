@@ -33,6 +33,14 @@ const (
 
 	// tokenReviewPath is the cluster-scoped TokenReview endpoint.
 	tokenReviewPath = "/apis/authentication.k8s.io/v1/tokenreviews"
+
+	// maxConcurrentVerifications bounds the number of in-flight TokenReview
+	// API calls. Identity gate runs before body parsing and negative results
+	// are never cached, so without this bound every request with a unique
+	// bearer token spawns one outbound POST — unbounded goroutine/FD growth
+	// and control-plane load billed to the proxy's own credential. Overflow
+	// fails closed with ErrUnavailable (503 identity_unavailable).
+	maxConcurrentVerifications = 64
 )
 
 // TokenReviewerOptions tunes the TokenReviewer. Zero values fall back to the
@@ -84,6 +92,9 @@ type TokenReviewer struct {
 	// clientTokenPath is the projected ServiceAccount token file; empty
 	// disables reload and pins clientToken for the process lifetime.
 	clientTokenPath string
+	// verifySem bounds the number of in-flight TokenReview API calls
+	// (see maxConcurrentVerifications).
+	verifySem chan struct{}
 }
 
 // NewTokenReviewer builds a TokenReviewer from the given options, applying the
@@ -122,6 +133,7 @@ func NewTokenReviewer(opts TokenReviewerOptions) (*TokenReviewer, error) {
 		timeout:         opts.Timeout,
 		cacheTTL:        opts.CacheTTL,
 		httpClient:      &http.Client{Transport: transport},
+		verifySem:       make(chan struct{}, maxConcurrentVerifications),
 		cache: tokenCache{
 			entries:    map[string]cacheEntry{},
 			maxEntries: opts.CacheMaxEntries,
@@ -161,8 +173,8 @@ func (r *TokenReviewer) bearer() string {
 
 // Verify attests the presented token via the TokenReview API. A cached
 // positive result short-circuits the API call; failures are never cached.
-// Cache misses re-read the proxy's own ServiceAccount token so kubelet's
-// ~hourly rotation is picked up without a pod restart.
+// Cache misses re-read the proxy's own ServiceAccount token (rotation) and
+// contend for the in-flight call bound; overflow fails closed.
 func (r *TokenReviewer) Verify(ctx context.Context, token string) (*Principal, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("%w: missing credential", ErrInvalidToken)
@@ -212,6 +224,16 @@ type tokenReviewResponse struct {
 // ErrInvalidToken.
 func (r *TokenReviewer) tokenReview(ctx context.Context, token string) (*Principal, error) {
 	r.refreshClientToken()
+
+	// Bound the in-flight TokenReview calls: the semaphore is acquired around
+	// the outbound call only (cache hits never reach here) and released via
+	// defer, so a slot is never held longer than the per-call timeout.
+	select {
+	case r.verifySem <- struct{}{}:
+		defer func() { <-r.verifySem }()
+	default:
+		return nil, fmt.Errorf("%w: too many concurrent TokenReview verifications in flight", ErrUnavailable)
+	}
 
 	body, err := json.Marshal(tokenReviewRequest{
 		APIVersion: "authentication.k8s.io/v1",

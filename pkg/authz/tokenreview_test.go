@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -414,5 +415,72 @@ func TestTokenReviewerOwnCredentialRejected(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "ServiceAccount") {
 		t.Errorf("error %q does not name the proxy's own ServiceAccount credential", err)
+	}
+}
+
+// --- Concurrency bound (F2) -----------------------------------------------------------
+
+// TestTokenReviewerVerifyConcurrencyBound pins the amplification bound:
+// in-flight TokenReview calls are capped by the semaphore; overflow fails
+// closed with ErrUnavailable promptly instead of spawning unbounded outbound
+// calls, and every permit is released once the calls drain.
+func TestTokenReviewerVerifyConcurrencyBound(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, maxConcurrentVerifications)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		entered <- struct{}{}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": map[string]any{
+				"authenticated": true,
+				"user":          map[string]any{"username": "system:serviceaccount:ns:producer"},
+			},
+		})
+	}))
+	t.Cleanup(api.Close)
+
+	r := newTestReviewer(t, api.URL, func(o *TokenReviewerOptions) {
+		o.Timeout = 30 * time.Second
+	})
+
+	// Saturate the semaphore: one blocked Verify goroutine per permit.
+	var wg sync.WaitGroup
+	for i := range maxConcurrentVerifications {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, _ = r.Verify(context.Background(), fmt.Sprintf("producer-token-%d", i))
+		}(i)
+	}
+	for range maxConcurrentVerifications {
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("fake API never received all in-flight TokenReview calls")
+		}
+	}
+
+	// Overflow must fail closed promptly, not block or spawn an unbounded call.
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Verify(context.Background(), "overflow-token")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("overflow Verify = %v, want ErrUnavailable", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("overflow Verify blocked instead of failing closed")
+	}
+
+	// Release and assert the goroutines drain and no permit leaks.
+	close(release)
+	wg.Wait()
+	if n := len(r.verifySem); n != 0 {
+		t.Fatalf("semaphore leaked %d permits after drain", n)
 	}
 }
