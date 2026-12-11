@@ -174,8 +174,10 @@ func ValidateRouting() error {
 				return fmt.Errorf("routing.firstParty.namespaces[%d]: namespace %q contains token %q that is not a legal NATS publish token (wildcards, whitespace and non-ASCII are rejected)", i, ns, tok)
 			}
 		}
-		for j := i + 1; j < len(r.FirstParty.Namespaces); j++ {
-			other := r.FirstParty.Namespaces[j]
+		// Any second namespace collides with this one — either it subsumes
+		// it (nested stems) or both derive the same subject space — so the
+		// first subsequent namespace decides the diagnostic.
+		for _, other := range r.FirstParty.Namespaces[i+1:] {
 			a, b := strings.Split(ns, "."), strings.Split(other, ".")
 			if tokenPrefix(a, b) || tokenPrefix(b, a) {
 				return fmt.Errorf("conflicting namespace ownership: %q subsumes %q — a type under both would derive two different subjects", ns, other)

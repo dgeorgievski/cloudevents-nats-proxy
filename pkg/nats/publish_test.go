@@ -38,16 +38,6 @@ func (m *mockPublisher) PublishAsync(subj string, data []byte, opts ...nats.PubO
 	return &mockAckFuture{err: m.ackErr}, nil
 }
 
-func (m *mockPublisher) subjects() []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]string, 0, len(m.calls))
-	for _, c := range m.calls {
-		out = append(out, c.subject)
-	}
-	return out
-}
-
 func (m *mockPublisher) calls0() []mockCall {
 	m.mu.Lock()
 	defer m.mu.Unlock()
