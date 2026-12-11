@@ -233,7 +233,7 @@ func (r *TokenReviewer) ttlFor(token string) time.Duration {
 	ttl := r.cacheTTL
 
 	if exp, ok := tokenExpiry(token); ok {
-		if remaining := exp.Sub(time.Now()) - expSkew; remaining < ttl {
+		if remaining := time.Until(exp) - expSkew; remaining < ttl {
 			ttl = remaining
 		}
 	}
