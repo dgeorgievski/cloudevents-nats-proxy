@@ -384,6 +384,12 @@ func TestReadmeCneContract(t *testing.T) {
 		"body_too_large",
 		"nats_publish_failed",
 		"internal_error",
+		// Issue #40: producer identity and authorization outcomes.
+		"Producer identity and authorization",
+		"unauthenticated",
+		"forbidden",
+		"no_route",
+		"identity_unavailable",
 		// Binary-mode attribute headers.
 		"Ce-Specversion",
 		"Ce-Type",
