@@ -70,12 +70,12 @@ func TestResolveRoute_DerivationFailures(t *testing.T) {
 	}
 
 	failing := []string{
-		"io.cne.created.v1",      // 1-token remainder: no domain+event beyond the namespace
-		"io.cne.a.v1",            // same, spelled out
-		"io.cne.k8s.*.v1",        // wildcard token
-		"io.cne.k8s.>.v1",        // trailing-wildcard token
+		"io.cne.created.v1",              // 1-token remainder: no domain+event beyond the namespace
+		"io.cne.a.v1",                    // same, spelled out
+		"io.cne.k8s.*.v1",                // wildcard token
+		"io.cne.k8s.>.v1",                // trailing-wildcard token
 		"io.cne.k8s.deployment state.v1", // whitespace token
-		"io.cne.kün.st.v1",       // non-ASCII token
+		"io.cne.kün.st.v1",               // non-ASCII token
 	}
 
 	for _, eventType := range failing {
@@ -127,9 +127,9 @@ func TestResolveRoute_Mappings(t *testing.T) {
 	}
 
 	misses := []string{
-		"com.vendor.sensor.reading.v2", // near-miss version
+		"com.vendor.sensor.reading.v2",  // near-miss version
 		"com.vendor.sensor.readings.v1", // near-miss token
-		"com.vendor.other.reading.v1",  // the wildcard key does not cover it
+		"com.vendor.other.reading.v1",   // the wildcard key does not cover it
 	}
 	for _, eventType := range misses {
 		got, err := ResolveRoute(eventType)
