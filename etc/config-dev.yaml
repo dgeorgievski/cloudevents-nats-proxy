@@ -52,3 +52,5 @@ nats:
 notify:
   appName: nats-events-proxy
   errUrl: http://localhost:7080/api/v1/errnotify
+authorization:
+  enabled: false # local/dev only: no cluster to verify tokens against. See README "Producer identity and authorization".

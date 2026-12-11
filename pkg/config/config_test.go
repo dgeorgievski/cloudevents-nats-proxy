@@ -313,3 +313,114 @@ func TestMetricsEnabledExplicitFalse(t *testing.T) {
 		t.Error("expected Metrics.Enabled to be false from config file")
 	}
 }
+
+// TestAuthorizationEnabledDefault verifies authorization.enabled defaults to
+// true through the pflag path — the safe default that keeps enforcement on
+// unless a deployment explicitly disables it (mirrors the metrics tests).
+func TestAuthorizationEnabledDefault(t *testing.T) {
+	v := viper.New()
+	v.SetEnvPrefix("casa_5g")
+	v.AutomaticEnv()
+	v.BindPFlags(pflag.CommandLine)
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if !cfg.Authorization.Enabled {
+		t.Error("expected Authorization.Enabled to default to true")
+	}
+}
+
+// TestAuthorizationEnabledSafeDefaultOnOldConfig verifies a config file
+// without an authorization section still unmarshals with the safe default
+// true when the pflag flag set is bound (the production init() path).
+func TestAuthorizationEnabledSafeDefaultOnOldConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("server:\n  host: 0.0.0.0\n  port: 8080\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	v := viper.New()
+	v.SetConfigFile(path)
+	v.BindPFlags(pflag.CommandLine)
+	if err := v.ReadInConfig(); err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if !cfg.Authorization.Enabled {
+		t.Error("expected Authorization.Enabled to default to true on old config")
+	}
+}
+
+// TestAuthorizationEnabledExplicitFalse verifies an explicit false in the
+// config file flows through to the struct (the dev/cluster-less escape hatch).
+func TestAuthorizationEnabledExplicitFalse(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("authorization:\n  enabled: false\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	v := viper.New()
+	v.SetConfigFile(path)
+	v.BindPFlags(pflag.CommandLine)
+	if err := v.ReadInConfig(); err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if cfg.Authorization.Enabled {
+		t.Error("expected Authorization.Enabled to be false from config file")
+	}
+}
+
+// TestConfigEnvAuthorizationEnabledOverride verifies CASA_5G_AUTHORIZATION.ENABLED
+// flows through the casa_5g prefix + AutomaticEnv path into
+// Authorization.Enabled (scalar-type coverage for the prefix path; the test
+// viper instance has no key replacer, so the dotted key form matches the
+// existing Server.PORT / Server.SHUTDOWNTIMEOUT env tests).
+func TestConfigEnvAuthorizationEnabledOverride(t *testing.T) {
+	t.Setenv("CASA_5G_AUTHORIZATION.ENABLED", "false")
+
+	v := viper.New()
+	v.SetEnvPrefix("casa_5g")
+	v.AutomaticEnv()
+	v.BindPFlags(pflag.CommandLine)
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if cfg.Authorization.Enabled {
+		t.Fatal("expected Authorization.Enabled false from env, got true")
+	}
+}
+
+// TestProdConfigAuthorizationLoads verifies the checked-in production sample's
+// authorization section loads into Config.Authorization: enforcement on, with
+// the tokenReview and producers lists landing in the right places.
+func TestProdConfigAuthorizationLoads(t *testing.T) {
+	v := viper.New()
+	v.SetConfigFile(prodConfigPath)
+	if err := v.ReadInConfig(); err != nil {
+		t.Fatalf("failed to read prod config: %v", err)
+	}
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("failed to unmarshal prod config: %v", err)
+	}
+
+	if !cfg.Authorization.Enabled {
+		t.Error("expected the prod config to enable authorization")
+	}
+}

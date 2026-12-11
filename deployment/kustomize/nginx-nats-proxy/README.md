@@ -25,14 +25,22 @@ way `cloudevents-nats-proxy.local` is exposed (see the repository README).
 
 ## Test
 
+Producer identity is enforced — the CNE dev overlay enables authorization
+and grants the demo `events-producer` ServiceAccount `/demo/*` sources and
+`io.cne.*` types. Mint a token for it with a TokenRequest, present it as a
+bearer credential, and use claims covered by that grant:
+
 ```sh
+TOKEN=$(kubectl -n app-health-5g create token events-producer --duration=1h)
+
 curl -v \
+ -H "Authorization: Bearer ${TOKEN}" \
  -H "Ce-Id: e7d95c20-6eb4-4614-946d-27b0ce41c7ff" \
- -H "Ce-Source: /apis/namespaces/dimitar/clone-build-n4qhgl" \
- -H "Ce-Subject: clone-build-n4qhgl"  \
+ -H "Ce-Source: /demo/nginx-harness" \
+ -H "Ce-Subject: nginx-harness" \
  -H "Ce-Specversion: 1.0" \
- -H "Ce-Type: dev.tekton.event.pipelinerun.test.dimi.http.v1" \
- -H "Content-Type: application/json"  \
+ -H "Ce-Type: io.cne.build.pipelinerun.started.v1" \
+ -H "Content-Type: application/json" \
  -d @event.json http://nginx-nats-proxy.local/api/v1/event
 ```
 

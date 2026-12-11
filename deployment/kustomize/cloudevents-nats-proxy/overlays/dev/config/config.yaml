@@ -52,3 +52,16 @@ nats:
 notify:
   appName: cloudevents-nats-proxy
   errURL: http://healthcat-events/api/v1/errnotify
+authorization:
+  enabled: true
+  producers:
+    - name: dev-demo-producer
+      serviceAccounts:
+        - system:serviceaccount:app-health-5g:events-producer
+      sources:
+        - /demo/*
+        - /apis/namespaces/*
+        - https://ci.example.internal/pipeline/*
+      typeNamespaces:
+        - io.cne.*
+      externalTypes: []

@@ -50,6 +50,11 @@ nats:
       subjects:
         - "io.cne.>"
       storage: memory
+
+authorization:
+  # Local demo only: there is no cluster to verify tokens against.
+  # See "Producer identity and authorization" below for the cluster flow.
+  enabled: false
 ```
 
 Start the proxy:
@@ -92,6 +97,7 @@ Precedence (highest first): CLI flag > environment variable (`CASA_5G_*`) > conf
 | `--server.logLevel` | string | `debug` | Global log level |
 | `--server.shutdownTimeout` | duration | `10s` | Graceful shutdown budget: HTTP stop + NATS drain |
 | `--metrics.enabled` | bool | `true` | Mount/unmount the `/metrics` route |
+| `--authorization.enabled` | bool | `true` | Enforce producer identity and grant checks on `POST /api/v1/event` |
 
 ### Environment variables
 
@@ -105,6 +111,7 @@ are not realistically settable this way.
 | `CASA_5G_SERVER_LOGLEVEL` | `server.logLevel` |
 | `CASA_5G_SERVER_SHUTDOWNTIMEOUT` | `server.shutdownTimeout` |
 | `CASA_5G_METRICS_ENABLED` | `metrics.enabled` |
+| `CASA_5G_AUTHORIZATION_ENABLED` | `authorization.enabled` |
 | `CASA_5G_NATS_URL` (pattern) | any file key, e.g. `nats.url` |
 
 `HOSTNAME` is read directly as the NATS client name; when it is unset, the
@@ -131,6 +138,12 @@ so no routing key exists.
 | `nats.streamsConfig[]` | list | — | Stream auto-provisioning: `name, description, subjects, retention, discard, maxConsumers, maxMsgs, maxBytes, maxAge, maxMsgsPerSubject, maxMsgSize, storage, noAck, duplicates, placement.tags, denyDelete, denyPurge, allowRollup, allowDirect` |
 | `nats.consumersConfig[]` | list | — | Durable consumer auto-provisioning: `name, stream, description, filterSubject, deliverSubject, deliverGroup, deliverPolicy, ackPolicy, ackWait, replayPolicy, heartbeat, flowControl, maxDeliver, maxAckPending, sampleFrequency` |
 | `metrics.enabled` | bool | `true` | `/metrics` route |
+| `authorization.enabled` | bool | `true` | Enforce producer identity and grants on ingest; `false` is the dev/cluster-less escape hatch — see "Producer identity and authorization" |
+| `authorization.tokenReview.audience` | string | `cloudevents-nats-proxy` | Audience the producer token is verified against |
+| `authorization.tokenReview.timeout` | duration | `5s` | Per-call TokenReview API timeout |
+| `authorization.tokenReview.cacheTTL` | duration | `5m` | Positive-verification cache TTL, additionally capped by the token's `exp` claim |
+| `authorization.tokenReview.cacheMaxEntries` | int | `1024` | Verification cache size bound |
+| `authorization.producers[]` | list | — | Producer grants: `name, serviceAccounts[], sources[], typeNamespaces[], externalTypes[]` |
 | `notify.appName` | string | — | Failure-notify identity |
 | `notify.errUrl` | string | — | Failure-notify sink URL |
 | `notify.timeout` | duration | `15s` | Notify HTTP timeout |
@@ -151,7 +164,7 @@ Request bodies larger than **1 MiB** are rejected with HTTP 413.
 | GET, POST | `/` | 200 JSON welcome message |
 | GET | `/healthz` | 200 `OK` — used as **both liveness and readiness** probe |
 | GET | `/version` | 200 JSON `{"version":"<semver>","revision":"<git sha>"}` |
-| POST | `/api/v1/event` | CloudEvent ingest: 200 `{"data":{"id","subject"}}`; 400 `malformed_event` / `invalid_type` / `unreadable_body`; 413 `body_too_large`; 500 `nats_publish_failed` / `internal_error` |
+| POST | `/api/v1/event` | CloudEvent ingest: 200 `{"data":{"id","subject"}}`; 400 `malformed_event` / `invalid_type` / `unreadable_body`; 401 `unauthenticated`; 403 `forbidden`; 413 `body_too_large`; 422 `no_route`; 500 `nats_publish_failed` / `internal_error`; 503 `identity_unavailable` |
 | GET | `/metrics` | Prometheus exposition, mounted only when `metrics.enabled` (default `true`) |
 
 Besides the `cloudevents_nats_proxy_events_in_flight` gauge, the standard Go
@@ -238,9 +251,13 @@ Errors answer a structured body:
 | 400 | `malformed_event` | Body is not a valid CloudEvent 1.0 envelope: missing required attributes, unparsable body, unknown spec version or encoding. |
 | 400 | `invalid_type` | `type` fails the grammar above. |
 | 400 | `unreadable_body` | Request body cannot be read. |
+| 401 | `unauthenticated` | Missing or non-Bearer `Authorization` header, empty token, or the TokenReview API answered `authenticated: false`. |
+| 403 | `forbidden` | The verified producer's grants do not cover the event's `source` or `type` — see "Producer identity and authorization". |
 | 413 | `body_too_large` | Request body exceeds 1 MiB. |
+| 422 | `no_route` | The event is valid and authorized, but no configured stream covers its type. |
 | 500 | `nats_publish_failed` | NATS publish fails: connection lost, stream not found, publish or ack failure. |
 | 500 | `internal_error` | Any other internal failure. |
+| 503 | `identity_unavailable` | Identity verification infrastructure failed (API unreachable, timeout, non-200, or no in-cluster context) — fail closed. |
 
 ### Worked examples
 
@@ -323,6 +340,118 @@ printf '\x08\x01\x12\x06temp-1' | curl -sS -i -X POST http://localhost:8080/api/
 The raw bytes pass through unchanged, published to subject
 `com.vendor.sensor.reading.v1`.
 
+## Producer identity and authorization
+
+When `authorization.enabled` is on (the default), every
+`POST /api/v1/event` must present a Kubernetes-bound bearer credential, and
+the verified producer must hold grants covering the event's `source` and
+`type`. The gates run strictly before the publish path: a rejected request
+never touches JetStream, and `/healthz` stays open.
+
+### How identity is verified
+
+- The request carries `Authorization: Bearer <token>` — in cluster, the
+  ServiceAccount token automounted into the producer's pod.
+- The proxy verifies the token against the Kubernetes TokenReview API with a
+  stdlib `net/http` client, authenticated with its own automounted
+  ServiceAccount token; the `base/auth-delegator.yaml` ClusterRoleBinding
+  grants the TokenReview verb via the built-in `system:auth-delegator` role.
+- The verified principal is the TokenReview-attested
+  `status.user.username` — `system:serviceaccount:<namespace>:<name>` for a
+  ServiceAccount token. Grants are looked up solely by that username: no
+  request attribute (`source`, `type`, `subject`, `id`, `time`, extensions,
+  `data`) ever selects or confers grants, and grants across matching entries
+  are unioned.
+- Positive verifications are cached under `hex(SHA-256(token))` with TTL
+  `min(cacheTTL, token exp − 30s)` and bounded by `cacheMaxEntries`.
+  Negative results are never cached — revocation is immediate — and the raw
+  token is never used as a cache key and never logged.
+
+### Trust boundary
+
+The API server attests *who* is calling (the principal) and the token's
+audience and expiry; the proxy's `authorization.producers[]` decides *what*
+that principal may publish. A producer can only present credentials the
+cluster issued to it, so identity cannot be spoofed through request
+contents — the remaining attack surface is the grant list itself: an empty
+`producers` list rejects everyone with 403.
+
+### Grant matching semantics
+
+- `serviceAccounts`: exact principal usernames
+  (`system:serviceaccount:<namespace>:<name>`).
+- `sources` (`/`-separated) and `typeNamespaces` (`.`-separated): token-wise
+  scope patterns; `*` is valid only as the trailing wildcard, and matching
+  respects token boundaries — `com.example.team1.*` covers
+  `com.example.team1.a.b.c.v1` but **not** the look-alike
+  `com.example.team10.x` (token `team10` ≠ `team1`), and a trailing `*`
+  requires at least one token (`io.cne.*` does not cover bare `io.cne`).
+- `externalTypes`: exact event types only; `*` is rejected.
+- At startup, when enforcement is on, `Validate()` aborts boot on
+  mispositioned `*`, empty scope lists, or entries without any grant.
+
+### Outcomes
+
+| HTTP | Code | Condition |
+|---|---|---|
+| 401 | `unauthenticated` | Missing or non-Bearer `Authorization` header, empty token, or TokenReview answered `authenticated: false`. |
+| 403 | `forbidden` | The verified principal holds no grants covering the event's `source` or `type`; the message distinguishes no entry, out-of-scope source, foreign type namespace, and unmapped external type. |
+| 422 | `no_route` | The event is valid and authorized, but no configured stream covers its type — the grant check runs first, so an unauthorized producer never learns routing information. |
+| 503 | `identity_unavailable` | TokenReview infrastructure failure — API unreachable, timeout, non-200, or missing in-cluster context. Fail closed. |
+
+### Zero-config new event types
+
+Grants scope type *namespaces*, not a fixed type list. The dev overlay
+grants the demo producer `io.cne.*`, so it may publish any type under that
+namespace — including ones never mentioned in any configuration. Submitting
+`io.cne.k8s.node-pressure.v1` with source `/demo/quickstart` answers
+`200 {"data":{"id":"…","subject":"io.cne.k8s.node-pressure.v1"}}` and lands
+in the existing `EVENTS` stream (`io.cne.>`), with config and grants
+byte-identical to the previous submission. Contrast: a producer granted only
+`io.cne.team1.*` submitting `io.cne.team2.brand-new-event.v1` answers
+`403 forbidden`.
+
+### Dev flow (TokenRequest)
+
+The dev overlay creates the demo ServiceAccount `events-producer` and grants
+it the `/demo/*`, `/apis/namespaces/*`, and `https://ci.example.internal/pipeline/*` source
+scopes and `io.cne.*` type namespace:
+
+```shell
+TOKEN=$(kubectl -n app-health-5g create token events-producer --duration=1h)
+
+curl -sS -i -X POST http://cloudevents-nats-proxy.local/api/v1/event \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "Content-Type: application/cloudevents+json" \
+  -d '{
+    "specversion": "1.0",
+    "id": "a1b2c3d4-0000-4000-8000-000000000001",
+    "source": "/demo/quickstart",
+    "type": "io.cne.k8s.node-pressure.v1",
+    "data": {"node": "worker-3", "pressure": "memory"}
+  }'
+```
+
+### Real producers: audience-bound tokens
+
+Production producers should mint audience-bound tokens instead of presenting
+the automounted one, via a projected volume:
+
+```yaml
+volumes:
+  - name: cne-audience
+    projected:
+      sources:
+        - serviceAccountToken:
+            audience: cloudevents-nats-proxy
+            expirationSeconds: 3600
+            path: token
+```
+
+Mount the volume, present the file's content as the bearer credential, and
+keep the audience in sync with `authorization.tokenReview.audience`
+(default `cloudevents-nats-proxy`).
+
 ## Deployment
 
 ### Docker
@@ -363,6 +492,12 @@ and readiness; verify the rendered manifests with
 The `dev` overlay targets a local kind cluster with ingress-nginx; apply the
 NATS dev overlay (`deployment/kustomize/nats/overlays/dev/`) first and expose
 `cloudevents-nats-proxy.local` via `/etc/hosts` or port-forward.
+
+The dev overlay also enables producer authorization: it creates the demo
+ServiceAccount `events-producer`, grants it in the overlay config, and
+applies a cluster-scoped `ClusterRoleBinding` for TokenReview — see
+[Producer identity and authorization](#producer-identity-and-authorization)
+and `deployment/kustomize/cloudevents-nats-proxy/README.md`.
 
 ## Development
 
