@@ -1,0 +1,340 @@
+package authz
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+// TokenReview tuning defaults (zero-value fallbacks, mirroring the
+// nats.setup.retryPause handling in pkg/nats).
+const (
+	defaultAudience        = "cloudevents-nats-proxy"
+	defaultTimeout         = 5 * time.Second
+	defaultCacheTTL        = 5 * time.Minute
+	defaultCacheMaxEntries = 1024
+
+	// expSkew is the safety margin subtracted from a token's exp claim when
+	// capping the cache TTL: a cached positive result can never outlive the
+	// credential's real validity window.
+	expSkew = 30 * time.Second
+
+	// tokenReviewPath is the cluster-scoped TokenReview endpoint.
+	tokenReviewPath = "/apis/authentication.k8s.io/v1/tokenreviews"
+)
+
+// TokenReviewerOptions tunes the TokenReviewer. Zero values fall back to the
+// package defaults (see the *Default constants).
+type TokenReviewerOptions struct {
+	// APIURL is the Kubernetes API server base URL (e.g.
+	// https://10.0.0.1:443 or https://kubernetes.default.svc).
+	APIURL string
+	// ClientToken is the proxy's own auto-mounted ServiceAccount token, sent
+	// as the bearer credential of the TokenReview call.
+	ClientToken string
+	// CACertPEM is the cluster CA bundle for the API server TLS
+	// verification; empty falls back to the system pool.
+	CACertPEM []byte
+	// Audience is the audience the producer token is verified against
+	// (empty -> defaultAudience).
+	Audience string
+	// Timeout bounds a single TokenReview call (0 -> defaultTimeout).
+	Timeout time.Duration
+	// CacheTTL caps how long a positive verification result is cached
+	// (0 -> defaultCacheTTL), additionally capped by the token's exp claim.
+	CacheTTL time.Duration
+	// CacheMaxEntries bounds the cache size (0 -> defaultCacheMaxEntries).
+	CacheMaxEntries int
+}
+
+// TokenReviewer verifies producer tokens against the Kubernetes TokenReview
+// API, attesting the principal (status.user.username) — never a self-claimed
+// header. Verification results are cached per unique token (SHA-256-keyed,
+// positive-only); invalid tokens are re-checked every time so revocation is
+// immediate.
+type TokenReviewer struct {
+	apiURL      string
+	clientToken string
+	audience    string
+	timeout     time.Duration
+	cacheTTL    time.Duration
+	httpClient  *http.Client
+	cache       tokenCache
+}
+
+// NewTokenReviewer builds a TokenReviewer from the given options, applying the
+// package defaults for zero values and wiring the cluster CA when provided.
+func NewTokenReviewer(opts TokenReviewerOptions) (*TokenReviewer, error) {
+	if opts.APIURL == "" {
+		return nil, fmt.Errorf("TokenReviewerOptions.APIURL must not be empty")
+	}
+	if opts.Audience == "" {
+		opts.Audience = defaultAudience
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = defaultTimeout
+	}
+	if opts.CacheTTL <= 0 {
+		opts.CacheTTL = defaultCacheTTL
+	}
+	if opts.CacheMaxEntries <= 0 {
+		opts.CacheMaxEntries = defaultCacheMaxEntries
+	}
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if len(opts.CACertPEM) > 0 {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(opts.CACertPEM) {
+			return nil, fmt.Errorf("CACertPEM is not a valid PEM certificate bundle")
+		}
+		transport.TLSClientConfig = &tls.Config{RootCAs: pool}
+	}
+
+	return &TokenReviewer{
+		apiURL:      strings.TrimRight(opts.APIURL, "/"),
+		clientToken: opts.ClientToken,
+		audience:    opts.Audience,
+		timeout:     opts.Timeout,
+		cacheTTL:    opts.CacheTTL,
+		httpClient:  &http.Client{Transport: transport},
+		cache: tokenCache{
+			entries:    map[string]cacheEntry{},
+			maxEntries: opts.CacheMaxEntries,
+		},
+	}, nil
+}
+
+// Verify attests the presented token via the TokenReview API. A cached
+// positive result short-circuits the API call; failures are never cached.
+func (r *TokenReviewer) Verify(ctx context.Context, token string) (*Principal, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, fmt.Errorf("%w: missing credential", ErrInvalidToken)
+	}
+
+	// The raw token is never a map key and never logged: the cache key is its
+	// SHA-256 hash.
+	key := cacheKey(token)
+	if p, ok := r.cache.get(key); ok {
+		return p, nil
+	}
+
+	principal, err := r.tokenReview(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+
+	r.cache.set(key, principal, r.ttlFor(token))
+	return principal, nil
+}
+
+// tokenReviewRequest / tokenReviewResponse mirror the wire shape of the
+// authentication.k8s.io/v1 TokenReview API.
+type tokenReviewRequest struct {
+	APIVersion string    `json:"apiVersion"`
+	Kind       string    `json:"kind"`
+	Spec       tokenSpec `json:"spec"`
+}
+
+type tokenSpec struct {
+	Token     string   `json:"token"`
+	Audiences []string `json:"audiences"`
+}
+
+type tokenReviewResponse struct {
+	Status struct {
+		Authenticated bool `json:"authenticated"`
+		User          struct {
+			Username string   `json:"username"`
+			Groups   []string `json:"groups"`
+		} `json:"user"`
+	} `json:"status"`
+}
+
+// tokenReview performs the API call. Failures to reach or parse the response
+// are ErrUnavailable (fail-closed); an explicit authenticated:false is
+// ErrInvalidToken.
+func (r *TokenReviewer) tokenReview(ctx context.Context, token string) (*Principal, error) {
+	body, err := json.Marshal(tokenReviewRequest{
+		APIVersion: "authentication.k8s.io/v1",
+		Kind:       "TokenReview",
+		Spec: tokenSpec{
+			Token:     token,
+			Audiences: []string{r.audience},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: marshal TokenReview request: %v", ErrUnavailable, err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.apiURL+tokenReviewPath, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("%w: build TokenReview request: %v", ErrUnavailable, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if r.clientToken != "" {
+		req.Header.Set("Authorization", "Bearer "+r.clientToken)
+	}
+
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: TokenReview API call failed: %v", ErrUnavailable, err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("%w: read TokenReview response: %v", ErrUnavailable, err)
+	}
+
+	// The TokenReview API answers creates with 201 (and 200 on some API
+	// server versions); anything else is an infrastructure failure.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return nil, fmt.Errorf("%w: TokenReview API returned HTTP %d", ErrUnavailable, resp.StatusCode)
+	}
+
+	var tr tokenReviewResponse
+	if err := json.Unmarshal(respBody, &tr); err != nil {
+		return nil, fmt.Errorf("%w: decode TokenReview response: %v", ErrUnavailable, err)
+	}
+
+	if !tr.Status.Authenticated {
+		return nil, fmt.Errorf("%w: TokenReview reported the token as not authenticated", ErrInvalidToken)
+	}
+	if tr.Status.User.Username == "" {
+		return nil, fmt.Errorf("%w: TokenReview attested no username", ErrInvalidToken)
+	}
+
+	return &Principal{
+		Username: tr.Status.User.Username,
+		Groups:   tr.Status.User.Groups,
+	}, nil
+}
+
+// ttlFor computes the cache TTL for a token: min(cacheTTL, exp − now − skew),
+// where exp is read from the JWT payload claim. The signature is never
+// verified — TokenReview is the verification; the claim is used solely for
+// cache eviction. A token without a decodable exp (legacy inline tokens) uses
+// cacheTTL only.
+func (r *TokenReviewer) ttlFor(token string) time.Duration {
+	ttl := r.cacheTTL
+
+	if exp, ok := tokenExpiry(token); ok {
+		if remaining := exp.Sub(time.Now()) - expSkew; remaining < ttl {
+			ttl = remaining
+		}
+	}
+
+	return ttl
+}
+
+// tokenExpiry decodes the exp claim of a JWT-style token (base64url payload,
+// signature never verified). It reports false for anything not decodable.
+func tokenExpiry(token string) (time.Time, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return time.Time{}, false
+	}
+
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return time.Time{}, false
+	}
+
+	var claims struct {
+		Exp float64 `json:"exp"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil || claims.Exp <= 0 {
+		return time.Time{}, false
+	}
+
+	return time.Unix(int64(claims.Exp), 0), true
+}
+
+// cacheKey returns the hex SHA-256 of the token: the raw token is never a map
+// key and is never logged.
+func cacheKey(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// cacheEntry is a cached positive verification result with its absolute
+// expiry.
+type cacheEntry struct {
+	principal *Principal
+	expiresAt time.Time
+}
+
+// tokenCache is a mutex-guarded, positive-only TTL cache keyed by the
+// token's SHA-256 hash. Invalid results are never stored, so revocation is
+// immediate.
+type tokenCache struct {
+	mu         sync.Mutex
+	entries    map[string]cacheEntry
+	maxEntries int
+}
+
+// get returns the cached principal for key when a non-expired entry exists.
+func (c *tokenCache) get(key string) (*Principal, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	e, ok := c.entries[key]
+	if !ok || !time.Now().Before(e.expiresAt) {
+		return nil, false
+	}
+
+	return e.principal, true
+}
+
+// set stores a positive result under key with the given TTL. A non-positive
+// TTL (the token is at or past its exp−skew horizon) skips the cache. On
+// insert the cache sweeps expired entries and, while still over cap, evicts
+// the shortest-remaining-TTL entry (linear scan; the cap is small by design).
+func (c *tokenCache) set(key string, p *Principal, ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := time.Now()
+	for k, e := range c.entries {
+		if !now.Before(e.expiresAt) {
+			delete(c.entries, k)
+		}
+	}
+
+	for len(c.entries) >= c.maxEntries {
+		var victim string
+		var victimExpiry time.Time
+		first := true
+		for k, e := range c.entries {
+			if first || e.expiresAt.Before(victimExpiry) {
+				victim, victimExpiry, first = k, e.expiresAt, false
+			}
+		}
+		if first {
+			// Unreachable while len(c.entries) >= maxEntries >= 1, kept as a
+			// guard so a zero cap can never loop forever.
+			break
+		}
+		delete(c.entries, victim)
+	}
+
+	c.entries[key] = cacheEntry{principal: p, expiresAt: now.Add(ttl)}
+}
