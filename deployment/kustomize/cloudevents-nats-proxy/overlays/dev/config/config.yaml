@@ -16,7 +16,8 @@ nats:
   - name: EVENTS
     description: "CNE events stream"
     subjects:
-      - "io.cne.>"
+      - "events.>"
+      - "vendor.>"
     retention: limits
     discard: old   
     maxConsumers: -1 # unlimited
@@ -37,7 +38,7 @@ nats:
   - name: EVENTS
     stream: EVENTS
     description: "CNE events filter"
-    filterSubject: "io.cne.>"
+    filterSubject: "events.>"
     deliverSubject:  events.cne
     deliverPolicy: all
     ackPolicy: explicit
@@ -48,6 +49,18 @@ nats:
     maxDeliver: 10
     maxAckPending: 100
     sampleFrequency: "100" # percentage
+
+# Deterministic routing (issue #41): first-party types under io.cne derive
+# their canonical subject events.<domain>.<event>.<major>; external types
+# need an explicit mapping. Unmapped/ununderivable types answer 422
+# no_route — never silently dropped. Validated at boot (fail-fast).
+routing:
+  firstParty:
+    namespaces:
+      - "io.cne"
+  mappings:
+    - type: "com.vendor.sensor.reading.v1"
+      subject: "vendor.sensor.reading.1"
 
 notify:
   appName: cloudevents-nats-proxy
@@ -64,4 +77,5 @@ authorization:
         - https://ci.example.internal/pipeline/*
       typeNamespaces:
         - io.cne.*
-      externalTypes: []
+      externalTypes:
+        - com.vendor.sensor.reading.v1

@@ -26,8 +26,8 @@ import (
 // with the same routes as main() — against an embedded NATS server, and asserts
 // the CNE contract end to end:
 //   - a spec-valid structured CloudEvent POST returns 200 {"data":{"id","subject"}}
-//     and lands on the NATS subject equal to its type, captured by the
-//     wildcard stream;
+//     and lands on its canonical derived subject (issue #41), captured by the
+//     events.> wildcard stream;
 //   - binary mode (Ce-* headers) and a no-payload event follow the same
 //     contract;
 //   - spec-invalid / invalid-JSON POSTs are rejected with 400 malformed_event
@@ -66,6 +66,7 @@ func TestHTTPToNATSIntegration(t *testing.T) {
 	savedDump := config.Conf.Nats.DumpEvents
 	savedStreams := config.Conf.Nats.StreamsConfig
 	savedConsumers := config.Conf.Nats.ConsumersConfig
+	savedRouting := config.Conf.Routing
 	t.Cleanup(func() {
 		config.Conf.Nats.Url = savedUrl
 		config.Conf.Nats.Port = savedPort
@@ -73,23 +74,28 @@ func TestHTTPToNATSIntegration(t *testing.T) {
 		config.Conf.Nats.DumpEvents = savedDump
 		config.Conf.Nats.StreamsConfig = savedStreams
 		config.Conf.Nats.ConsumersConfig = savedConsumers
+		config.Conf.Routing = savedRouting
 	})
 
 	config.Conf.Nats.Url = "127.0.0.1"
 	config.Conf.Nats.Port = addr.Port
 	config.Conf.Nats.ClientDefaultName = "integration-test-client"
 	config.Conf.Nats.DumpEvents = nil
-	// The stream subscribes with an event-type wildcard: every CNE event under
-	// io.cne.* is captured by its type-as-subject routing.
+	// The stream subscribes with the derived-space wildcard: every
+	// first-party event's canonical subject (events.<…>.<major>) is captured.
 	config.Conf.Nats.StreamsConfig = []config.StreamConfig{
 		{
 			Name:     "EVENTS",
-			Subjects: []string{"io.cne.>"},
+			Subjects: []string{"events.>"},
 			Storage:  "memory",
 			Rplicas:  1,
 		},
 	}
 	config.Conf.Nats.ConsumersConfig = nil
+	// Routing stub: io.cne first-party types derive their canonical subject.
+	config.Conf.Routing = config.Routing{
+		FirstParty: config.FirstParty{Namespaces: []string{"io.cne"}},
+	}
 
 	// Exercise the real boot path: connect → wire → create the stream.
 	if err := tknats.Setup(context.Background(), tknats.SetupOptions{FailFast: true}); err != nil {
@@ -162,7 +168,7 @@ func TestHTTPToNATSIntegration(t *testing.T) {
 	}
 
 	// checkSuccess verifies the 200 success contract: data.id (the event id)
-	// and data.subject (always equal to the event type).
+	// and data.subject (the canonical resolved subject).
 	checkSuccess := func(respBody, wantID, wantSubject string) {
 		t.Helper()
 		var success struct {
@@ -183,7 +189,7 @@ func TestHTTPToNATSIntegration(t *testing.T) {
 	}
 
 	// fetchOne pulls a single message from subject and verifies the subject
-	// (deterministic type-as-subject routing) and the event id in the payload.
+	// (deterministic derived-subject routing) and the event id in the payload.
 	fetchOne := func(subject, wantID string) {
 		t.Helper()
 		sub, err := pjs.PullSubscribe(subject, "")
@@ -212,11 +218,11 @@ func TestHTTPToNATSIntegration(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("valid event: got HTTP %d, want 200 (body: %s)", resp.StatusCode, body)
 	}
-	checkSuccess(body, "integration-test-event-1", eventType)
+	checkSuccess(body, "integration-test-event-1", "events.integration.event.1")
 
 	// --- Valid case (binary mode, Ce-* headers) ----------------------------------
-	// The publish contract is mode-independent: subject = type, envelope passed
-	// through with the payload.
+	// The publish contract is mode-independent: the resolved subject, envelope
+	// passed through with the payload.
 	binType := "io.cne.e2e.binary.v1"
 	binBody := `{"sensor":"temp-1","celsius":21.5}`
 	binHeaders := map[string]string{
@@ -231,7 +237,7 @@ func TestHTTPToNATSIntegration(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("binary event: got HTTP %d, want 200 (body: %s)", resp.StatusCode, body)
 	}
-	checkSuccess(body, "integration-test-event-2", binType)
+	checkSuccess(body, "integration-test-event-2", "events.e2e.binary.1")
 
 	// --- Valid case (structured mode, no payload) ---------------------------------
 	npType := "io.cne.e2e.nopayload.v1"
@@ -240,7 +246,7 @@ func TestHTTPToNATSIntegration(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("no-payload event: got HTTP %d, want 200 (body: %s)", resp.StatusCode, body)
 	}
-	checkSuccess(body, "integration-test-event-3", npType)
+	checkSuccess(body, "integration-test-event-3", "events.e2e.nopayload.1")
 
 	// Bounded poll: the publishes are acked synchronously before the handler
 	// writes the responses, but poll rather than assert synchronously.
@@ -258,11 +264,11 @@ func TestHTTPToNATSIntegration(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	// Stronger check: fetch each event from its type subject and verify the
-	// captured message — all three were captured through the io.cne.> wildcard.
-	fetchOne(eventType, "integration-test-event-1")
-	fetchOne(binType, "integration-test-event-2")
-	fetchOne(npType, "integration-test-event-3")
+	// Stronger check: fetch each event from its derived subject and verify the
+	// captured message — all three were captured through the events.> wildcard.
+	fetchOne("events.integration.event.1", "integration-test-event-1")
+	fetchOne("events.e2e.binary.1", "integration-test-event-2")
+	fetchOne("events.e2e.nopayload.1", "integration-test-event-3")
 
 	// --- Malformed cases --------------------------------------------------------
 	malformed := []struct {

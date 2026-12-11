@@ -117,6 +117,15 @@ func main() {
 		log.Fatal().Err(err).Msg("Failed to set up producer authorization")
 	}
 
+	// Deterministic routing (issue #41): validate the routing configuration
+	// (first-party namespaces, external-type mappings) before any NATS side
+	// effect. A failure here is fatal — a config that cannot route fails
+	// boot with an explicit diagnostic instead of silently answering 422 to
+	// every event. Runs unconditionally: routing is not authorization.
+	if err := nats.ValidateRouting(); err != nil {
+		log.Fatal().Err(err).Msg("Failed to validate routing configuration")
+	}
+
 	r := newRouter()
 
 	address := fmt.Sprintf("%s:%d",
