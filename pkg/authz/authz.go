@@ -285,10 +285,15 @@ func validateScopePattern(pattern string, sep byte) error {
 // boundary matching: tokens are compared whole (exact, case-sensitive),
 // there is no partial-token prefix matching anywhere. A trailing "*" matches
 // ONE OR MORE tokens beyond the stem, never zero; a pattern without a
-// trailing "*" matches exactly (token-for-token, equal length).
+// trailing "*" matches exactly (token-for-token, equal length). An empty
+// pattern or value never matches — strings.Split("", sep) yields [""], which
+// a bare "*" pattern would otherwise wrongly cover.
 //
 // Types use sep='.' and source scopes use sep='/'.
 func matchScope(pattern, value string, sep byte) bool {
+	if pattern == "" || value == "" {
+		return false
+	}
 	p := strings.Split(pattern, string(sep))
 	v := strings.Split(value, string(sep))
 

@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +42,11 @@ const (
 	// and control-plane load billed to the proxy's own credential. Overflow
 	// fails closed with ErrUnavailable (503 identity_unavailable).
 	maxConcurrentVerifications = 64
+
+	// maxResponseBytes caps a TokenReview response read (64 KiB); the API
+	// answer is tiny, so anything larger is truncated and fails to decode —
+	// ErrUnavailable, fail-closed.
+	maxResponseBytes = 64 << 10
 )
 
 // TokenReviewerOptions tunes the TokenReviewer. Zero values fall back to the
@@ -124,6 +130,10 @@ func NewTokenReviewer(opts TokenReviewerOptions) (*TokenReviewer, error) {
 		}
 		transport.TLSClientConfig = &tls.Config{RootCAs: pool}
 	}
+
+	// The cluster API is reached directly; never inherit the host's
+	// environment proxy settings.
+	transport.Proxy = nil
 
 	return &TokenReviewer{
 		apiURL:          strings.TrimRight(opts.APIURL, "/"),
@@ -221,7 +231,8 @@ type tokenReviewResponse struct {
 
 // tokenReview performs the API call. Failures to reach or parse the response
 // are ErrUnavailable (fail-closed); an explicit authenticated:false is
-// ErrInvalidToken.
+// ErrInvalidToken. Only cache-miss verifications reach here, so the outbound
+// call sees a freshly re-read proxy bearer and a free concurrency slot.
 func (r *TokenReviewer) tokenReview(ctx context.Context, token string) (*Principal, error) {
 	r.refreshClientToken()
 
@@ -244,7 +255,7 @@ func (r *TokenReviewer) tokenReview(ctx context.Context, token string) (*Princip
 		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("%w: marshal TokenReview request: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: marshal TokenReview request: %w", ErrUnavailable, err)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
@@ -252,7 +263,7 @@ func (r *TokenReviewer) tokenReview(ctx context.Context, token string) (*Princip
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.apiURL+tokenReviewPath, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("%w: build TokenReview request: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: build TokenReview request: %w", ErrUnavailable, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if bearer := r.bearer(); bearer != "" {
@@ -261,20 +272,20 @@ func (r *TokenReviewer) tokenReview(ctx context.Context, token string) (*Princip
 
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: TokenReview API call failed: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: TokenReview API call failed: %w", ErrUnavailable, err)
 	}
 	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return nil, fmt.Errorf("%w: read TokenReview response: %w", ErrUnavailable, err)
+	}
 
 	// The producer token rides in the request body and yields
 	// authenticated:false when it is bad; a 401/403 on the call itself is
 	// about the CALLER — the proxy's own ServiceAccount credential.
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, fmt.Errorf("%w: TokenReview API rejected the proxy's own ServiceAccount credential (HTTP %d): the in-cluster token may be missing, expired, or rejected", ErrUnavailable, resp.StatusCode)
-	}
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("%w: read TokenReview response: %v", ErrUnavailable, err)
 	}
 
 	// The TokenReview API answers creates with 201 (and 200 on some API
@@ -285,7 +296,7 @@ func (r *TokenReviewer) tokenReview(ctx context.Context, token string) (*Princip
 
 	var tr tokenReviewResponse
 	if err := json.Unmarshal(respBody, &tr); err != nil {
-		return nil, fmt.Errorf("%w: decode TokenReview response: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: decode TokenReview response: %w", ErrUnavailable, err)
 	}
 
 	if !tr.Status.Authenticated {
@@ -365,6 +376,8 @@ type tokenCache struct {
 }
 
 // get returns the cached principal for key when a non-expired entry exists.
+// The caller receives a shallow copy (Groups cloned) so the cache is
+// mutation-proof.
 func (c *tokenCache) get(key string) (*Principal, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -374,7 +387,7 @@ func (c *tokenCache) get(key string) (*Principal, bool) {
 		return nil, false
 	}
 
-	return e.principal, true
+	return &Principal{Username: e.principal.Username, Groups: slices.Clone(e.principal.Groups)}, true
 }
 
 // set stores a positive result under key with the given TTL. A non-positive

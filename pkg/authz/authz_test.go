@@ -60,6 +60,13 @@ func TestMatchScope(t *testing.T) {
 		{"source wildcard needs one token", "/apis/namespaces/team1/*", "/apis/namespaces/team1", '/', false},
 		{"exact source scope", "/demo/quickstart", "/demo/quickstart", '/', true},
 		{"source scope rejects different prefix", "/demo/*", "/vendor/quickstart", '/', false},
+
+		// Empty pattern/value never match: strings.Split("", sep) yields [""],
+		// which a bare "*" pattern would otherwise wrongly cover.
+		{"bare wildcard rejects empty value", "*", "", '/', false},
+		{"wildcard rejects empty type value", "io.cne.*", "", '.', false},
+		{"empty pattern never matches", "", "io.cne.x", '.', false},
+		{"wildcard rejects empty source value", "/demo/*", "", '/', false},
 	}
 
 	for _, tc := range cases {

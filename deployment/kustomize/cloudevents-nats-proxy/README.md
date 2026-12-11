@@ -30,7 +30,8 @@ For the full deployment flow — how the config Secret is provisioned, probes, a
 The dev overlay enables producer identity enforcement
 (`authorization.enabled: true`) and grants the demo ServiceAccount
 `events-producer` — created by `overlays/dev/events-producer.yaml` — to
-publish any `/demo/*` source under any `io.cne.*` type.
+publish any `/demo/*`, `/apis/namespaces/*`, or `https://ci.example.internal/pipeline/*`
+source under any `io.cne.*` type.
 
 It also applies `base/auth-delegator.yaml`: a **cluster-scoped**
 `ClusterRoleBinding` binding the proxy's ServiceAccount to the built-in

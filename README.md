@@ -414,7 +414,8 @@ byte-identical to the previous submission. Contrast: a producer granted only
 ### Dev flow (TokenRequest)
 
 The dev overlay creates the demo ServiceAccount `events-producer` and grants
-it `/demo/*` sources and `io.cne.*` types:
+it the `/demo/*`, `/apis/namespaces/*`, and `https://ci.example.internal/pipeline/*` source
+scopes and `io.cne.*` type namespace:
 
 ```shell
 TOKEN=$(kubectl -n app-health-5g create token events-producer --duration=1h)
