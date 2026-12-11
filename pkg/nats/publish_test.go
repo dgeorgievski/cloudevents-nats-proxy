@@ -110,33 +110,53 @@ func installPublishMock(t *testing.T, pubErr error, ackErr error) *mockPublisher
 	return mock
 }
 
-// callProcessEvent invokes ProcessEvent directly; the in-flight counter is
-// owned by ReceiveEvent, so direct calls need no manual Add.
-func callProcessEvent(t *testing.T, e cloudevents.Event) error {
+// callProcessEvent invokes ProcessEvent directly with the caller-resolved
+// subject; the in-flight counter is owned by ReceiveEvent, so direct calls
+// need no manual Add.
+func callProcessEvent(t *testing.T, e cloudevents.Event, subject string) error {
 	t.Helper()
-	return ProcessEvent(e)
+	return ProcessEvent(e, subject)
 }
 
-// TestProcessEventPublishesToEventType verifies the deterministic contract:
-// the event is published to its own type, and the published payload is the
-// marshalled CloudEvent envelope (id and type carried through).
-func TestProcessEventPublishesToEventType(t *testing.T) {
+// TestProcessEventPublishesToGivenSubject pins the publish-path contract
+// (issue #41): ProcessEvent publishes exactly once to the GIVEN
+// caller-resolved subject, for any input — the no-drop / no-fan-out contract
+// now lives in ResolveRoute + the handler gates, so the publish path itself
+// is unconditional. The published payload is the marshalled CloudEvent
+// envelope (id and type carried through).
+func TestProcessEventPublishesToGivenSubject(t *testing.T) {
 	mock := installPublishMock(t, nil, nil)
 
-	eventType := "io.cne.k8s.deployment-state.v1"
-	if err := callProcessEvent(t, newEvent(eventType, "src")); err != nil {
-		t.Fatalf("ProcessEvent returned error: %v", err)
+	cases := []struct {
+		eventType string
+		subject   string
+	}{
+		{"io.cne.k8s.deployment-state.v1", "events.k8s.deployment-state.1"},
+		{"io.cne.testing.result.v1", "events.testing.result.1"},
+		{"com.vendor.sensor.reading.v1", "vendor.sensor.reading.1"},
+		// Non-conforming types: the publish path still forwards to the given
+		// subject; validation and resolution are upstream's job.
+		{"foo", "events.foo.x.1"},
+	}
+
+	for _, tc := range cases {
+		if err := callProcessEvent(t, newEvent(tc.eventType, "src"), tc.subject); err != nil {
+			t.Fatalf("ProcessEvent(%q, %q) returned error: %v", tc.eventType, tc.subject, err)
+		}
 	}
 
 	calls := mock.calls0()
-	if len(calls) != 1 {
-		t.Fatalf("expected exactly one publish, got %d", len(calls))
+	if len(calls) != len(cases) {
+		t.Fatalf("expected exactly one publish per event (%d), got %d", len(cases), len(calls))
 	}
-	if calls[0].subject != eventType {
-		t.Errorf("publish subject %q, want %q", calls[0].subject, eventType)
+	for i, tc := range cases {
+		if calls[i].subject != tc.subject {
+			t.Errorf("publish %d: subject %q, want %q", i, calls[i].subject, tc.subject)
+		}
 	}
+
 	data := string(calls[0].data)
-	if !strings.Contains(data, eventType) || !strings.Contains(data, "test-id") {
+	if !strings.Contains(data, cases[0].eventType) || !strings.Contains(data, "test-id") {
 		t.Errorf("published payload is not the marshalled event: %s", data)
 	}
 }
@@ -146,7 +166,7 @@ func TestProcessEventPublishesToEventType(t *testing.T) {
 func TestProcessEventExactlyOnce(t *testing.T) {
 	mock := installPublishMock(t, nil, nil)
 
-	if err := callProcessEvent(t, newEvent("io.cne.testing.result.v1", "src")); err != nil {
+	if err := callProcessEvent(t, newEvent("io.cne.testing.result.v1", "src"), "events.testing.result.1"); err != nil {
 		t.Fatalf("ProcessEvent returned error: %v", err)
 	}
 	if got := len(mock.calls0()); got != 1 {
@@ -162,7 +182,7 @@ func TestProcessEventPublishErrorNotifies(t *testing.T) {
 	postsBefore := atomic.LoadInt32(&notifyPosts)
 	installPublishMock(t, pubErr, nil)
 
-	err := callProcessEvent(t, newEvent("io.cne.k8s.deployment-state.v1", "src"))
+	err := callProcessEvent(t, newEvent("io.cne.k8s.deployment-state.v1", "src"), "events.k8s.deployment-state.1")
 	if err == nil {
 		t.Fatal("expected the PublishAsync error to be returned")
 	}
@@ -188,7 +208,7 @@ func TestProcessEventAckErrorReturnsError(t *testing.T) {
 	postsBefore := atomic.LoadInt32(&notifyPosts)
 	installPublishMock(t, nil, ackErr)
 
-	err := callProcessEvent(t, newEvent("io.cne.k8s.deployment-state.v1", "src"))
+	err := callProcessEvent(t, newEvent("io.cne.k8s.deployment-state.v1", "src"), "events.k8s.deployment-state.1")
 	if err == nil {
 		t.Fatal("expected the ack error to be returned, got nil")
 	}

@@ -31,7 +31,7 @@ func TestShutdownDrainsInFlight(t *testing.T) {
 
 	// ReceiveEvent increments inFlight and spawns ProcessEvent, which returns
 	// quickly with the "NATS not connected" guard; the goroutine calls inFlight.Done().
-	ReceiveEvent(newEvent("healthcat.tekton.x", "src"))
+	ReceiveEvent(newEvent("healthcat.tekton.x", "src"), "events.healthcat.x.1")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
