@@ -1,75 +1,194 @@
 package nats
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/dgeorgievski/cloudevents-nats-proxy/pkg/config"
 )
 
-// TestSubjectEqualsType verifies the core CNE routing contract: after
-// ProcessEvent, the NATS publish subject equals event.Type() exactly — no
-// prefix, no transformation, no filter evaluation.
-func TestSubjectEqualsType(t *testing.T) {
-	eventTypes := []string{
-		"io.cne.k8s.deployment-state.v1",
-		"io.cne.testing.result.v1",
-		"io.cne.notify.created.v1",
-		"com.vendor.sensor.reading.v1",
-		"com.acme.a.b.c.v2",
+// snapshotRouting snapshots and restores config.Conf.Routing (mirrors
+// snapshotNatsRouting).
+func snapshotRouting(t *testing.T) {
+	t.Helper()
+
+	saved := config.Conf.Routing
+	t.Cleanup(func() {
+		config.Conf.Routing = saved
+	})
+}
+
+// TestResolveRoute_FirstPartyDerivation pins the derivation contract
+// (§2.2/§2.4): types under a declared first-party namespace derive their
+// canonical subject — every token between the namespace and the version
+// token is preserved, the "v" is stripped, and the result lands under the
+// reserved events. prefix.
+func TestResolveRoute_FirstPartyDerivation(t *testing.T) {
+	snapshotRouting(t)
+	config.Conf.Routing = config.Routing{
+		FirstParty: config.FirstParty{Namespaces: []string{"io.cne", "acme"}},
 	}
 
-	mock := installPublishMock(t, nil, nil)
+	cases := []struct {
+		eventType string
+		want      string
+	}{
+		{"io.cne.k8s.deployment-state.v1", "events.k8s.deployment-state.1"},
+		{"io.cne.testing.result.v1", "events.testing.result.1"},
+		{"io.cne.notify.created.v1", "events.notify.created.1"},
+		{"io.cne.k8s.node-pressure.v1", "events.k8s.node-pressure.1"},
+		{"io.cne.build.pipelinerun.started.v1", "events.build.pipelinerun.started.1"},
+		{"io.cne.a.b.c.v1", "events.a.b.c.1"},
+		// New versions of existing events route the same way.
+		{"io.cne.k8s.deployment-state.v2", "events.k8s.deployment-state.2"},
+		{"io.cne.k8s.deployment-state.v10", "events.k8s.deployment-state.10"},
+		// A 1-token namespace derives the same way.
+		{"acme.order.created.v1", "events.order.created.1"},
+	}
 
-	for _, eventType := range eventTypes {
-		if err := callProcessEvent(t, newEvent(eventType, "src")); err != nil {
-			t.Fatalf("ProcessEvent(%q) returned error: %v", eventType, err)
+	for _, tc := range cases {
+		got, err := ResolveRoute(tc.eventType)
+		if err != nil {
+			t.Errorf("ResolveRoute(%q): unexpected error: %v", tc.eventType, err)
+			continue
 		}
-	}
-
-	subjects := mock.subjects()
-	if len(subjects) != len(eventTypes) {
-		t.Fatalf("expected %d publishes (one per event), got %d: %v", len(eventTypes), len(subjects), subjects)
-	}
-	for i, eventType := range eventTypes {
-		if subjects[i] != eventType {
-			t.Errorf("publish %d: subject %q, want %q", i, subjects[i], eventType)
+		if got != tc.want {
+			t.Errorf("ResolveRoute(%q) = %q, want %q", tc.eventType, got, tc.want)
 		}
 	}
 }
 
-// TestNoSilentDrop pins that ProcessEvent has no "unmatched" path: every
-// event — including types the legacy CEL filters would have silently dropped
-// — is published exactly once to its own type. Type-grammar validation lives
-// upstream in the HTTP layer; the publish path never drops.
-func TestNoSilentDrop(t *testing.T) {
-	eventTypes := []string{
-		"io.cne.k8s.deployment-state.v1",
-		"io.cne.testing.result.v1",
-		"com.vendor.sensor.reading.v1",
-		// Non-conforming / legacy-style types: the publish path still
-		// forwards them; validation is the HTTP layer's job.
-		"foo",
-		"healthcat.tekton",
-		"legacy.three.token",
+// TestResolveRoute_DerivationFailures pins the deterministic failure modes
+// of the derivation: a first-party type with fewer than two tokens between
+// the namespace and the version token, or carrying a token that is not a
+// legal NATS publish token (wildcards, whitespace, non-ASCII), yields an
+// error wrapping ErrUnroutable — never a mangled subject.
+func TestResolveRoute_DerivationFailures(t *testing.T) {
+	snapshotRouting(t)
+	config.Conf.Routing = config.Routing{
+		FirstParty: config.FirstParty{Namespaces: []string{"io.cne"}},
 	}
 
-	mock := installPublishMock(t, nil, nil)
+	failing := []string{
+		"io.cne.created.v1",              // 1-token remainder: no domain+event beyond the namespace
+		"io.cne.a.v1",                    // same, spelled out
+		"io.cne.k8s.*.v1",                // wildcard token
+		"io.cne.k8s.>.v1",                // trailing-wildcard token
+		"io.cne.k8s.deployment state.v1", // whitespace token
+		"io.cne.kün.st.v1",               // non-ASCII token
+	}
 
-	for _, eventType := range eventTypes {
-		if err := callProcessEvent(t, newEvent(eventType, "src")); err != nil {
-			t.Fatalf("ProcessEvent(%q) returned error: %v", eventType, err)
+	for _, eventType := range failing {
+		got, err := ResolveRoute(eventType)
+		if err == nil {
+			t.Errorf("ResolveRoute(%q) = %q, want an ErrUnroutable error", eventType, got)
+			continue
+		}
+		if got != "" {
+			t.Errorf("ResolveRoute(%q): failure must not yield a subject, got %q", eventType, got)
+		}
+		if !errors.Is(err, ErrUnroutable) {
+			t.Errorf("ResolveRoute(%q): error %v does not wrap ErrUnroutable", eventType, err)
+		}
+	}
+}
+
+// TestResolveRoute_Mappings pins the explicit-mapping class: exact string
+// equality on the mapping type key (no wildcards, no patterns), multiple
+// entries, and near-misses that do NOT match.
+func TestResolveRoute_Mappings(t *testing.T) {
+	snapshotRouting(t)
+	config.Conf.Routing = config.Routing{
+		Mappings: []config.RouteMapping{
+			{Type: "com.vendor.sensor.reading.v1", Subject: "vendor.sensor.reading.1"},
+			// Many external types may share one canonical destination.
+			{Type: "com.vendor.a.x.v1", Subject: "vendor.shared.1"},
+			{Type: "com.vendor.b.x.v1", Subject: "vendor.shared.1"},
+			// A wildcard-looking key is a literal key: it never pattern-matches.
+			{Type: "com.vendor.*.reading.v1", Subject: "vendor.literal.1"},
+		},
+	}
+
+	hits := map[string]string{
+		"com.vendor.sensor.reading.v1": "vendor.sensor.reading.1",
+		"com.vendor.a.x.v1":            "vendor.shared.1",
+		"com.vendor.b.x.v1":            "vendor.shared.1",
+		"com.vendor.*.reading.v1":      "vendor.literal.1", // exact match on the literal key
+	}
+	for eventType, want := range hits {
+		got, err := ResolveRoute(eventType)
+		if err != nil {
+			t.Errorf("ResolveRoute(%q): unexpected error: %v", eventType, err)
+			continue
+		}
+		if got != want {
+			t.Errorf("ResolveRoute(%q) = %q, want %q", eventType, got, want)
 		}
 	}
 
-	subjects := mock.subjects()
-	if len(subjects) != len(eventTypes) {
-		t.Fatalf("expected exactly one publish per event (%d), got %d: %v",
-			len(eventTypes), len(subjects), subjects)
+	misses := []string{
+		"com.vendor.sensor.reading.v2",  // near-miss version
+		"com.vendor.sensor.readings.v1", // near-miss token
+		"com.vendor.other.reading.v1",   // the wildcard key does not cover it
 	}
-	for i, eventType := range eventTypes {
-		if subjects[i] != eventType {
-			t.Errorf("publish %d: subject %q, want %q", i, subjects[i], eventType)
+	for _, eventType := range misses {
+		got, err := ResolveRoute(eventType)
+		if err == nil {
+			t.Errorf("ResolveRoute(%q) = %q, want ErrUnroutable", eventType, got)
+		} else if !errors.Is(err, ErrUnroutable) {
+			t.Errorf("ResolveRoute(%q): error %v does not wrap ErrUnroutable", eventType, err)
 		}
+	}
+}
+
+// TestResolveRoute_Unroutable pins the explicit unroutable outcome: an
+// external type with no mapping, or an empty routing config, yields an
+// error wrapping ErrUnroutable and no subject.
+func TestResolveRoute_Unroutable(t *testing.T) {
+	snapshotRouting(t)
+
+	config.Conf.Routing = config.Routing{
+		FirstParty: config.FirstParty{Namespaces: []string{"io.cne"}},
+	}
+	if got, err := ResolveRoute("com.vendor.unmapped.pulse.v1"); err == nil || !errors.Is(err, ErrUnroutable) || got != "" {
+		t.Errorf("unmapped external type: got (%q, %v), want (\"\", ErrUnroutable)", got, err)
+	}
+
+	config.Conf.Routing = config.Routing{}
+	if got, err := ResolveRoute("io.cne.k8s.deployment-state.v1"); err == nil || !errors.Is(err, ErrUnroutable) || got != "" {
+		t.Errorf("empty routing config: got (%q, %v), want (\"\", ErrUnroutable)", got, err)
+	}
+}
+
+// TestResolveRoute_Precedence pins the resolution order (§2.5):
+// first-party derivation → exact mapping → ErrUnroutable. The classes are
+// disjoint by configuration (ValidateRouting rejects mapped types under
+// namespaces), but the order is contractual even for a hand-built config
+// that bypasses validation: derivation wins, and a failed derivation does
+// NOT fall through to a mapping.
+func TestResolveRoute_Precedence(t *testing.T) {
+	snapshotRouting(t)
+	config.Conf.Routing = config.Routing{
+		FirstParty: config.FirstParty{Namespaces: []string{"io.cne"}},
+		Mappings: []config.RouteMapping{
+			// Illegal config built directly (ValidateRouting would reject
+			// these keys — mapping types under a namespace): derivation must
+			// win regardless.
+			{Type: "io.cne.k8s.deployment-state.v1", Subject: "should.not.win"},
+			{Type: "io.cne.created.v1", Subject: "should.not.win.either"},
+		},
+	}
+
+	got, err := ResolveRoute("io.cne.k8s.deployment-state.v1")
+	if err != nil || got != "events.k8s.deployment-state.1" {
+		t.Errorf("derivation must win over a conflicting mapping: got (%q, %v)", got, err)
+	}
+
+	// A first-party type whose derivation fails must NOT fall through to a
+	// mapping, even when one exists for the same type.
+	got, err = ResolveRoute("io.cne.created.v1")
+	if err == nil || !errors.Is(err, ErrUnroutable) || got != "" {
+		t.Errorf("failed derivation must not fall through to a mapping: got (%q, %v)", got, err)
 	}
 }
 
@@ -84,6 +203,41 @@ func snapshotNatsRouting(t *testing.T) {
 		config.Conf.Nats.StreamsConfig = savedStreams
 		config.Conf.Nats.DumpEvents = savedDump
 	})
+}
+
+// TestIsPublishLegalToken pins the NATS publish-token predicate (§2.3):
+// non-empty, printable ASCII only, no wildcard characters.
+func TestIsPublishLegalToken(t *testing.T) {
+	legal := []string{"events", "k8s", "deployment-state", "1", "a", "Z", "0", "!", "~"}
+	for _, tok := range legal {
+		if !isPublishLegalToken(tok) {
+			t.Errorf("isPublishLegalToken(%q) = false, want true", tok)
+		}
+	}
+
+	illegal := []string{"", "*", ">", "a*", "a>b", "*a", ">", "a b", " ", "kün", "\t", "\x00", "\x7f"}
+	for _, tok := range illegal {
+		if isPublishLegalToken(tok) {
+			t.Errorf("isPublishLegalToken(%q) = true, want false", tok)
+		}
+	}
+}
+
+// TestDeriveSubject_Direct exercises DeriveSubject outside ResolveRoute,
+// including its own guards: a type not under the namespace and a malformed
+// version token both fail with ErrUnroutable.
+func TestDeriveSubject_Direct(t *testing.T) {
+	got, err := DeriveSubject("io.cne.k8s.deployment-state.v1", "io.cne")
+	if err != nil || got != "events.k8s.deployment-state.1" {
+		t.Errorf("DeriveSubject = (%q, %v), want (events.k8s.deployment-state.1, nil)", got, err)
+	}
+
+	if _, err := DeriveSubject("com.vendor.sensor.reading.v1", "io.cne"); !errors.Is(err, ErrUnroutable) {
+		t.Errorf("type outside namespace: got (%v), want ErrUnroutable", err)
+	}
+	if _, err := DeriveSubject("io.cne.k8s.deployment-state.x1", "io.cne"); !errors.Is(err, ErrUnroutable) {
+		t.Errorf("bad version token: got (%v), want ErrUnroutable", err)
+	}
 }
 
 // TestRouteKnown verifies the route-coverage gate: a subject is known when a

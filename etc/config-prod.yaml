@@ -14,7 +14,8 @@ nats:
   - name: EVENTS
     description: "CNE events stream"
     subjects:
-      - "io.cne.>"
+      - "events.>"
+      - "vendor.>"
     retention: limits
     discard: old   
     maxConsumers: -1 # unlimited
@@ -35,7 +36,7 @@ nats:
   - name: EVENTS
     stream: EVENTS
     description: "CNE events filter"
-    filterSubject: "io.cne.>"
+    filterSubject: "events.>"
     deliverSubject:  events.cne
     deliverPolicy: all
     ackPolicy: explicit
@@ -46,6 +47,21 @@ nats:
     maxDeliver: 10
     maxAckPending: 100
     sampleFrequency: "100" # percentage
+
+# Deterministic routing (issue #41): first-party types under io.cne derive
+# their canonical subject events.<domain>.<event>.<major>. Validated at
+# boot (fail-fast).
+routing:
+  firstParty:
+    namespaces:
+      - "io.cne"
+  # Explicit routes for external types. Every mapped subject must be
+  # covered by a stream subject above and must stay outside the derived
+  # events. space. With no mappings, external types answer 422 no_route.
+  # mappings:
+  #   - type: "com.vendor.sensor.reading.v1"
+  #     subject: "vendor.sensor.reading.1"
+
 authorization:
   enabled: true
   # producers: empty grants reject every request (403) — configure at least one producer.

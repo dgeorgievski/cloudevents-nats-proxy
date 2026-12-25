@@ -103,7 +103,7 @@ func TestProcessEventSetupConcurrentNoRace(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					_ = ProcessEvent(newEvent("events.concurrent", "src"))
+					_ = ProcessEvent(newEvent("events.concurrent", "src"), "events.concurrent.x.1")
 				}
 			}
 		}()

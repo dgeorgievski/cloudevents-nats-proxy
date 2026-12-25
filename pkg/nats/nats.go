@@ -73,37 +73,35 @@ func jetStreamFull() (nats.JetStreamContext, bool) {
 	return ctx, true
 }
 
-// Hand over the event to ProcessEvent and return. The counter is incremented
-// before spawning so Shutdown can wait for this goroutine to finish; the
-// matching decrement lives in the spawned goroutine, not in ProcessEvent —
-// ProcessEvent is also called directly (e.g. by the HTTP handler), where a
-// blind decrement would drive the counter negative.
-func ReceiveEvent(event cloudevents.Event) {
-	// Increment before spawning so Shutdown can wait for this goroutine to finish.
+// Hand over the event and its caller-resolved canonical subject to
+// ProcessEvent, then return. The counter is incremented before spawning so
+// Shutdown can wait for this goroutine to finish; the matching decrement
+// lives in the spawned goroutine, not in ProcessEvent — ProcessEvent is
+// also called directly (e.g. by the HTTP handler), where a blind decrement
+// would drive the counter negative.
+func ReceiveEvent(event cloudevents.Event, subject string) {
+	// Increment before spawning so Shutdown can wait for this goroutine.
 	inFlight.Add(1)
 	go func() {
 		defer inFlight.Done()
-		ProcessEvent(event)
+		ProcessEvent(event, subject)
 	}()
 }
 
-// ProcessEvent publishes the event to the NATS subject named by its type: the
-// CNE routing contract is deterministic — subject = event.Type(), with no
-// filter evaluation and no drop path. Every accepted event is published
-// exactly once or an error is returned; NATS-side failures are wrapped with
-// ErrNatsPublish so the HTTP layer can tell them from internal ones. Called
-// both directly (the HTTP handler, synchronously per request) and from
-// ReceiveEvent's spawned goroutine; the in-flight counter is owned by
-// ReceiveEvent, never here.
-func ProcessEvent(event cloudevents.Event) error {
+// ProcessEvent publishes the event to the caller-resolved canonical NATS
+// subject (issue #41): route resolution happens once, upstream in the HTTP
+// handler (ResolveRoute + RouteKnown), and the resolved subject is passed
+// in — the publish path never re-derives it. Every accepted event is
+// published exactly once or an error is returned; NATS-side failures are
+// wrapped with ErrNatsPublish so the HTTP layer can tell them from internal
+// ones. Called both directly (the HTTP handler, synchronously per request)
+// and from ReceiveEvent's spawned goroutine; the in-flight counter is owned
+// by ReceiveEvent, never here.
+func ProcessEvent(event cloudevents.Event, subject string) error {
 	if config.Conf.Nats.DumpEvents != nil && config.Conf.Nats.DumpEvents.PrintReqFields {
-		DumpEvent(event)
+		DumpEvent(event, subject)
 		return nil
 	}
-
-	// The event type IS the NATS subject — no prefix, no transformation,
-	// no filter evaluation.
-	subject := event.Type()
 
 	if !isNatsConnected.Load() {
 		err := fmt.Errorf("%w: NATS not connected", ErrNatsPublish)
@@ -112,7 +110,7 @@ func ProcessEvent(event cloudevents.Event) error {
 			Err(err).
 			Str("id", event.ID()).
 			Str("source", event.Source()).
-			Str("type", subject).
+			Str("subject", subject).
 			Msg("ProcessEvent - NATS not connected, event not published")
 		notify.NotifyFailure("nats", "ProcessEvent - NATS not connected", err.Error())
 		return err
@@ -129,7 +127,7 @@ func ProcessEvent(event cloudevents.Event) error {
 			Err(err).
 			Str("id", event.ID()).
 			Str("source", event.Source()).
-			Str("type", subject).
+			Str("subject", subject).
 			Msg("ProcessEvent - JetStream not available, event not published")
 		notify.NotifyFailure("nats", "ProcessEvent - JetStream not available", err.Error())
 		return err
@@ -170,7 +168,7 @@ func ProcessEvent(event cloudevents.Event) error {
 			Debug().
 			Str("id", event.ID()).
 			Str("source", event.Source()).
-			Str("type", subject).
+			Str("subject", subject).
 			Str("stream", ok.Stream).
 			Bool("dup", ok.Duplicate).
 			Str("reply", ack.Msg().Reply).
@@ -182,7 +180,7 @@ func ProcessEvent(event cloudevents.Event) error {
 			Err(ko).
 			Str("id", event.ID()).
 			Str("source", event.Source()).
-			Str("type", subject).
+			Str("subject", subject).
 			Str("reply", ack.Msg().Reply).
 			Msg("event pub")
 		notify.NotifyFailure("nats", "Process event ack error", ko.Error())
@@ -195,13 +193,14 @@ func ProcessEvent(event cloudevents.Event) error {
 // DumpEvent logs the event's routing fields when nats.dumpEvents.printReqFields
 // is enabled. ProcessEvent short-circuits to DumpEvent in that mode (a
 // testing/debug aid), so the event is logged instead of published. The
-// logged subject is the event type, mirroring the publish path.
-func DumpEvent(event cloudevents.Event) error {
+// logged subject is the caller-resolved canonical subject, mirroring the
+// publish path.
+func DumpEvent(event cloudevents.Event, subject string) error {
 	if config.Conf.Nats.DumpEvents != nil && config.Conf.Nats.DumpEvents.PrintReqFields {
 		log.Debug().
 			Str("type", event.Type()).
 			Str("source", event.Source()).
-			Str("subject", event.Type()).
+			Str("subject", subject).
 			Msg("CloudEvent")
 	}
 

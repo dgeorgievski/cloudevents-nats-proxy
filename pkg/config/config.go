@@ -15,9 +15,35 @@ import (
 type Config struct {
 	Server        Server
 	Nats          Nats
+	Routing       Routing // NEW (issue #41)
 	Notify        Notify
 	Metrics       Metrics
 	Authorization Authorization // NEW (issue #40)
+}
+
+// Routing configures deterministic CloudEvent→NATS route resolution
+// (issue #41): first-party types derive their canonical subject from the
+// type grammar; external types must carry an explicit mapping. Validated
+// at boot by pkg/nats.ValidateRouting — main() fails startup on error.
+type Routing struct {
+	FirstParty FirstParty     `json:"firstParty"`
+	Mappings   []RouteMapping `json:"mappings"`
+}
+
+// FirstParty declares the type-namespace stem(s) whose types derive
+// canonical subjects. Exactly one namespace may be declared (see
+// ValidateRouting): the derivation strips the namespace prefix, so
+// distinct namespaces derive overlapping subject spaces.
+type FirstParty struct {
+	Namespaces []string `json:"namespaces"` // "."-separated stems, e.g. "io.cne"
+}
+
+// RouteMapping ties one external (non-first-party) event type to its
+// canonical NATS subject. Type matching is exact — no wildcards,
+// consistent with authorization externalTypes grants.
+type RouteMapping struct {
+	Type    string `json:"type"`
+	Subject string `json:"subject"`
 }
 
 type Server struct {

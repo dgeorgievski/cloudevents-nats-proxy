@@ -28,7 +28,7 @@ func newEvent(eventType, source string) cloudevents.Event {
 func TestDumpEventEnabledNoStdoutDump(t *testing.T) {
 	config.Conf.Nats.DumpEvents = &config.DumpEvents{PrintReqFields: true}
 
-	if err := DumpEvent(newEvent("io.cne.k8s.deployment-state.v1", "src")); err != nil {
+	if err := DumpEvent(newEvent("io.cne.k8s.deployment-state.v1", "src"), "events.k8s.deployment-state.1"); err != nil {
 		t.Fatalf("DumpEvent returned error: %v", err)
 	}
 }
@@ -38,7 +38,7 @@ func TestDumpEventEnabledNoStdoutDump(t *testing.T) {
 // (the event is logged instead of published).
 func TestProcessEventDumpEnabledReturnsNil(t *testing.T) {
 	config.Conf.Nats.DumpEvents = &config.DumpEvents{PrintReqFields: true}
-	if err := ProcessEvent(newEvent("io.cne.k8s.deployment-state.v1", "src")); err != nil {
+	if err := ProcessEvent(newEvent("io.cne.k8s.deployment-state.v1", "src"), "events.k8s.deployment-state.1"); err != nil {
 		t.Fatalf("ProcessEvent with DumpEvents enabled should return nil, got: %v", err)
 	}
 }
@@ -49,7 +49,7 @@ func TestProcessEventDumpEnabledReturnsNil(t *testing.T) {
 // instead of panicking.
 func TestProcessEventNoNatsReturnsError(t *testing.T) {
 	config.Conf.Nats.DumpEvents = nil
-	err := ProcessEvent(newEvent("io.cne.k8s.deployment-state.v1", "src"))
+	err := ProcessEvent(newEvent("io.cne.k8s.deployment-state.v1", "src"), "events.k8s.deployment-state.1")
 	if err == nil {
 		t.Fatal("expected 'NATS not connected' error when DumpEvents disabled and not connected")
 	}
@@ -68,7 +68,7 @@ func TestProcessEventNotConnectedSurfacesFailure(t *testing.T) {
 	resetNatsState(t)
 
 	// Not connected: the guard must reject the event.
-	if err := ProcessEvent(newEvent("io.cne.k8s.deployment-state.v1", "src")); err == nil {
+	if err := ProcessEvent(newEvent("io.cne.k8s.deployment-state.v1", "src"), "events.k8s.deployment-state.1"); err == nil {
 		t.Fatal("expected ProcessEvent to return an error when NATS is not connected")
 	}
 

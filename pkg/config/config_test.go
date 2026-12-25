@@ -20,10 +20,11 @@ const prodConfigPath = "../../etc/config-prod.yaml"
 // boot.
 const devConfigPath = "../../etc/config-dev.yaml"
 
-// TestConfigRemovedKeys verifies the legacy routing keys are gone from the
-// schema and that a config file still carrying them parses without error
-// (viper's Unmarshal is non-strict: unknown keys are ignored), while the
-// retained keys still load.
+// TestConfigRemovedKeys verifies the legacy #39 routing keys (routing.filters,
+// nats.stream, nats.consumer, frontEnd) have no home in the schema, that a
+// config file still carrying them parses without error (viper's Unmarshal is
+// non-strict: unknown keys are ignored), that the new #41 routing section
+// shape is pinned, and that the retained keys still load.
 func TestConfigRemovedKeys(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
@@ -81,17 +82,74 @@ frontEnd:
 		t.Errorf("expected StreamsConfig[EVENTS] to load, got %+v", cfg.Nats.StreamsConfig)
 	}
 
-	// The removed keys have no home in the schema. The compiler already
-	// forbids cfg.Routing / cfg.Nats.Stream; reflection pins the
-	// struct-level removal so a regression cannot silently re-add them.
-	if _, ok := reflect.TypeOf(Config{}).FieldByName("Routing"); ok {
-		t.Error("Config must not have a Routing field")
+	// The legacy routing shape keeps no home: Config MUST have the #41
+	// Routing field, but Routing must NOT have a Filters field (the legacy
+	// routing.filters shape). The compiler already forbids cfg.Nats.Stream;
+	// reflection pins the struct-level shape so a regression cannot silently
+	// re-add the legacy keys.
+	routingType := reflect.TypeOf(Routing{})
+	if _, ok := reflect.TypeOf(Config{}).FieldByName("Routing"); !ok {
+		t.Error("Config must have a Routing field (issue #41)")
+	}
+	for _, field := range []string{"FirstParty", "Mappings"} {
+		if _, ok := routingType.FieldByName(field); !ok {
+			t.Errorf("Routing must have a %s field", field)
+		}
+	}
+	if _, ok := routingType.FieldByName("Filters"); ok {
+		t.Error("Routing must not have a Filters field (legacy routing.filters shape)")
 	}
 	natsType := reflect.TypeOf(Nats{})
 	for _, field := range []string{"Stream", "Consumer"} {
 		if _, ok := natsType.FieldByName(field); ok {
 			t.Errorf("Nats must not have a %s field", field)
 		}
+	}
+}
+
+// TestRoutingSectionLoads verifies the #41 routing section unmarshals into
+// the Config struct exactly: firstParty.namespaces and the mappings list.
+func TestRoutingSectionLoads(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+
+	cfgYAML := `
+routing:
+  firstParty:
+    namespaces:
+      - "io.cne"
+  mappings:
+    - type: "com.vendor.sensor.reading.v1"
+      subject: "vendor.sensor.reading.1"
+    - type: "com.vendor.other.thing.v1"
+      subject: "vendor.other.thing.1"
+`
+	if err := os.WriteFile(path, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	v := viper.New()
+	v.SetConfigFile(path)
+	if err := v.ReadInConfig(); err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+
+	if len(cfg.Routing.FirstParty.Namespaces) != 1 || cfg.Routing.FirstParty.Namespaces[0] != "io.cne" {
+		t.Errorf("expected firstParty.namespaces [io.cne], got %+v", cfg.Routing.FirstParty.Namespaces)
+	}
+	if len(cfg.Routing.Mappings) != 2 {
+		t.Fatalf("expected 2 mappings, got %+v", cfg.Routing.Mappings)
+	}
+	if cfg.Routing.Mappings[0].Type != "com.vendor.sensor.reading.v1" || cfg.Routing.Mappings[0].Subject != "vendor.sensor.reading.1" {
+		t.Errorf("mapping 0 = %+v", cfg.Routing.Mappings[0])
+	}
+	if cfg.Routing.Mappings[1].Type != "com.vendor.other.thing.v1" || cfg.Routing.Mappings[1].Subject != "vendor.other.thing.1" {
+		t.Errorf("mapping 1 = %+v", cfg.Routing.Mappings[1])
 	}
 }
 

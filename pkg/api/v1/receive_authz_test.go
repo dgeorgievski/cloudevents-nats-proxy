@@ -185,7 +185,8 @@ func TestEventsHandler_Unauthenticated(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			enableAuthorizationWith(t, demoGrant())
 			stubAuthenticate(t, nil, tc.stubErr)
-			stubStreams(t, "io.cne.>")
+			stubStreams(t, "events.>", "vendor.>")
+			stubRouting(t, []string{"io.cne"})
 
 			r, _ := newTestEngine()
 			got := captureEvents(t)
@@ -269,7 +270,8 @@ func TestEventsHandler_Forbidden(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			enableAuthorizationWith(t, tc.producers...)
 			stubAuthenticate(t, producerPrincipal, nil)
-			stubStreams(t, "io.cne.>")
+			stubStreams(t, "events.>", "vendor.>")
+			stubRouting(t, []string{"io.cne"})
 
 			r, _ := newTestEngine()
 			got := captureEvents(t)
@@ -291,8 +293,9 @@ func TestEventsHandler_Forbidden(t *testing.T) {
 // --- (c) Routable-but-unroutable and distinguishability (spec §4) --------------------------
 
 // TestEventsHandler_NoRoute pins the 422 outcome: a valid, authorized event
-// whose type no configured stream covers answers 422 no_route BEFORE any
-// publish (the recorder stays empty).
+// with no canonical destination — here an external type the producer is
+// granted but no mapping covers — answers 422 no_route BEFORE any publish
+// (the recorder stays empty).
 func TestEventsHandler_NoRoute(t *testing.T) {
 	enableAuthorizationWith(t, config.ProducerGrant{
 		Name:            "vendor",
@@ -301,9 +304,10 @@ func TestEventsHandler_NoRoute(t *testing.T) {
 		TypeNamespaces:  []string{"com.vendor.*"},
 	})
 	stubAuthenticate(t, producerPrincipal, nil)
-	// Streams cover only io.cne.> — the authorized com.vendor type is not
-	// routable.
-	stubStreams(t, "io.cne.>")
+	// Streams cover the routable spaces, but no mapping exists for the
+	// authorized com.vendor type — resolution fails before coverage.
+	stubStreams(t, "events.>", "vendor.>")
+	stubRouting(t, []string{"io.cne"})
 
 	r, _ := newTestEngine()
 	got := captureEvents(t)
@@ -323,7 +327,7 @@ func TestEventsHandler_NoRoute(t *testing.T) {
 // 401 unauthenticated, 403 forbidden, 422 no_route, 503 identity_unavailable.
 func TestEventsHandler_OutcomesDistinguishable(t *testing.T) {
 	// One grant shape covers an io.cne type for the producer; the vendor
-	// grant covers a type no stream routes.
+	// grant covers an external type no mapping routes.
 	enableAuthorizationWith(t,
 		demoGrant(),
 		config.ProducerGrant{
@@ -332,7 +336,8 @@ func TestEventsHandler_OutcomesDistinguishable(t *testing.T) {
 			Sources:         []string{"/vendor/*"},
 			TypeNamespaces:  []string{"com.vendor.*"},
 		})
-	stubStreams(t, "io.cne.>")
+	stubStreams(t, "events.>", "vendor.>")
+	stubRouting(t, []string{"io.cne"})
 
 	r, _ := newTestEngine()
 
@@ -395,7 +400,8 @@ func TestEventsHandler_OutcomesDistinguishable(t *testing.T) {
 func TestEventsHandler_AttributeSwapNoConferral(t *testing.T) {
 	enableAuthorizationWith(t, demoGrant())
 	stubAuthenticate(t, producerPrincipal, nil)
-	stubStreams(t, "io.cne.>")
+	stubStreams(t, "events.>", "vendor.>")
+	stubRouting(t, []string{"io.cne"})
 	// Stub the publish path so the 200-verdict cases do not need a live NATS.
 	captureEvents(t)
 
@@ -407,7 +413,7 @@ func TestEventsHandler_AttributeSwapNoConferral(t *testing.T) {
 	// Baseline: granted (source, type) → 200.
 	baseline := postEvent(r, []byte(structuredEvent("evt-base", grantedSource, grantedType)),
 		producerAuth(map[string]string{"Content-Type": "application/cloudevents+json"}))
-	assertSuccess(t, baseline, "evt-base", grantedType)
+	assertSuccess(t, baseline, "evt-base", "events.k8s.deployment-state.1")
 
 	t.Run("swapping the type to a foreign namespace is forbidden", func(t *testing.T) {
 		w := postEvent(r, []byte(structuredEvent("evt-1", grantedSource, "com.example.telemetry.reading.v1")),
@@ -481,7 +487,8 @@ func TestEventsHandler_AttributeSwapNoConferral(t *testing.T) {
 // TestEventsHandler_ZeroConfigNewType pins the zero-config property: a
 // producer under an existing type-namespace grant may introduce a
 // never-before-configured type with no config edit, no grant change and no
-// redeployment — while the same producer outside its namespace is refused.
+// redeployment — it lands on its derived canonical subject — while the same
+// producer outside its namespace is refused.
 func TestEventsHandler_ZeroConfigNewType(t *testing.T) {
 	enableAuthorizationWith(t, config.ProducerGrant{
 		Name:            "team1",
@@ -490,7 +497,8 @@ func TestEventsHandler_ZeroConfigNewType(t *testing.T) {
 		TypeNamespaces:  []string{"io.cne.team1.*"},
 	})
 	stubAuthenticate(t, producerPrincipal, nil)
-	stubStreams(t, "io.cne.>")
+	stubStreams(t, "events.>")
+	stubRouting(t, []string{"io.cne"})
 
 	r, _ := newTestEngine()
 	got := captureEvents(t)
@@ -498,13 +506,13 @@ func TestEventsHandler_ZeroConfigNewType(t *testing.T) {
 	// First submission: a type within the granted namespace.
 	w1 := postEvent(r, []byte(structuredEvent("evt-1", "/demo/run-1", "io.cne.team1.event.one.v1")),
 		producerAuth(map[string]string{"Content-Type": "application/cloudevents+json"}))
-	assertSuccess(t, w1, "evt-1", "io.cne.team1.event.one.v1")
+	assertSuccess(t, w1, "evt-1", "events.team1.event.one.1")
 
 	// Second submission: a NEVER-before-configured type. Config and grants are
 	// byte-identical between the two calls (nothing was edited in between).
 	w2 := postEvent(r, []byte(structuredEvent("evt-2", "/demo/run-1", "io.cne.team1.brand-new-event.v1")),
 		producerAuth(map[string]string{"Content-Type": "application/cloudevents+json"}))
-	assertSuccess(t, w2, "evt-2", "io.cne.team1.brand-new-event.v1")
+	assertSuccess(t, w2, "evt-2", "events.team1.brand-new-event.1")
 
 	// The same producer outside its namespace is refused.
 	w3 := postEvent(r, []byte(structuredEvent("evt-3", "/demo/run-1", "io.cne.team2.brand-new-event.v1")),
@@ -514,9 +522,66 @@ func TestEventsHandler_ZeroConfigNewType(t *testing.T) {
 	if len(*got) != 2 {
 		t.Fatalf("expected exactly 2 published events, got %d", len(*got))
 	}
-	if (*got)[1].Type() != "io.cne.team1.brand-new-event.v1" {
-		t.Errorf("published subject = %q, want the new type verbatim", (*got)[1].Type())
+	if (*got)[1].event.Type() != "io.cne.team1.brand-new-event.v1" {
+		t.Errorf("published event type = %q, want the new type verbatim", (*got)[1].event.Type())
 	}
+	if (*got)[1].subject != "events.team1.brand-new-event.1" {
+		t.Errorf("published subject = %q, want the derived subject of the new type", (*got)[1].subject)
+	}
+}
+
+// TestEventsHandler_ExternalTypeRouting pins the external-type routing
+// outcomes at the handler level: a producer granted an external type WITH a
+// mapping publishes exactly once to the configured subject; the same
+// producer with the type UNMAPPED answers 422 no_route with zero publishes —
+// the issue's "otherwise passes validation and authorization" case.
+func TestEventsHandler_ExternalTypeRouting(t *testing.T) {
+	vendorGrant := config.ProducerGrant{
+		Name:            "vendor",
+		ServiceAccounts: []string{producerPrincipal.Username},
+		Sources:         []string{"/vendor/*"},
+		ExternalTypes:   []string{"com.vendor.sensor.reading.v1"},
+	}
+
+	t.Run("granted and mapped publishes to the configured subject", func(t *testing.T) {
+		enableAuthorizationWith(t, vendorGrant)
+		stubAuthenticate(t, producerPrincipal, nil)
+		stubStreams(t, "events.>", "vendor.>")
+		stubRouting(t, nil, config.RouteMapping{Type: "com.vendor.sensor.reading.v1", Subject: "vendor.sensor.reading.1"})
+
+		r, _ := newTestEngine()
+		got := captureEvents(t)
+
+		w := postEvent(r, []byte(structuredEvent("evt-ext-1", "/vendor/gateway-1", "com.vendor.sensor.reading.v1")),
+			producerAuth(map[string]string{"Content-Type": "application/cloudevents+json"}))
+		assertSuccess(t, w, "evt-ext-1", "vendor.sensor.reading.1")
+		if len(*got) != 1 {
+			t.Fatalf("expected exactly 1 publish, got %d", len(*got))
+		}
+		if (*got)[0].subject != "vendor.sensor.reading.1" {
+			t.Errorf("published subject = %q, want the configured subject", (*got)[0].subject)
+		}
+		if (*got)[0].event.Type() != "com.vendor.sensor.reading.v1" {
+			t.Errorf("published envelope type = %q, want the original external type", (*got)[0].event.Type())
+		}
+	})
+
+	t.Run("granted but unmapped answers 422 with zero publishes", func(t *testing.T) {
+		enableAuthorizationWith(t, vendorGrant)
+		stubAuthenticate(t, producerPrincipal, nil)
+		stubStreams(t, "events.>", "vendor.>")
+		stubRouting(t, nil) // no mappings at all
+
+		r, _ := newTestEngine()
+		got := captureEvents(t)
+
+		w := postEvent(r, []byte(structuredEvent("evt-ext-2", "/vendor/gateway-1", "com.vendor.sensor.reading.v1")),
+			producerAuth(map[string]string{"Content-Type": "application/cloudevents+json"}))
+		assertError(t, w, http.StatusUnprocessableEntity, codeNoRoute)
+		if len(*got) != 0 {
+			t.Errorf("unmapped external type must not reach the publish path, got %d events", len(*got))
+		}
+	})
 }
 
 // --- Integration: enforcement against embedded NATS (spec §7) -----------------------------------
@@ -524,8 +589,8 @@ func TestEventsHandler_ZeroConfigNewType(t *testing.T) {
 // TestEventsHandler_AuthzIntegration drives the handler with enforcement on
 // against an embedded JetStream server (the pattern of
 // main_integration_test.go): rejected requests leave the EVENTS stream
-// untouched, accepted ones are captured under their type subject, and the
-// probes stay open throughout.
+// untouched, accepted ones are captured under their resolved canonical
+// subject (derived or mapped), and the probes stay open throughout.
 func TestEventsHandler_AuthzIntegration(t *testing.T) {
 	opts := &server.Options{
 		Host:      "127.0.0.1",
@@ -555,6 +620,7 @@ func TestEventsHandler_AuthzIntegration(t *testing.T) {
 	savedDump := config.Conf.Nats.DumpEvents
 	savedStreams := config.Conf.Nats.StreamsConfig
 	savedConsumers := config.Conf.Nats.ConsumersConfig
+	savedRouting := config.Conf.Routing
 	t.Cleanup(func() {
 		config.Conf.Nats.Url = savedUrl
 		config.Conf.Nats.Port = savedPort
@@ -562,6 +628,7 @@ func TestEventsHandler_AuthzIntegration(t *testing.T) {
 		config.Conf.Nats.DumpEvents = savedDump
 		config.Conf.Nats.StreamsConfig = savedStreams
 		config.Conf.Nats.ConsumersConfig = savedConsumers
+		config.Conf.Routing = savedRouting
 	})
 
 	config.Conf.Nats.Url = "127.0.0.1"
@@ -571,12 +638,20 @@ func TestEventsHandler_AuthzIntegration(t *testing.T) {
 	config.Conf.Nats.StreamsConfig = []config.StreamConfig{
 		{
 			Name:     "EVENTS",
-			Subjects: []string{"io.cne.>"},
+			Subjects: []string{"events.>", "vendor.>"},
 			Storage:  "memory",
 			Rplicas:  1,
 		},
 	}
 	config.Conf.Nats.ConsumersConfig = nil
+	// Routing stub: io.cne first-party types derive their canonical
+	// subject; the vendor external type carries an explicit mapping.
+	config.Conf.Routing = config.Routing{
+		FirstParty: config.FirstParty{Namespaces: []string{"io.cne"}},
+		Mappings: []config.RouteMapping{
+			{Type: "com.vendor.sensor.reading.v1", Subject: "vendor.sensor.reading.1"},
+		},
+	}
 
 	if err := tknats.Setup(context.Background(), tknats.SetupOptions{FailFast: true}); err != nil {
 		t.Fatalf("nats.Setup failed: %v", err)
@@ -703,9 +778,10 @@ func TestEventsHandler_AuthzIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("authorized event is published and captured", func(t *testing.T) {
+	t.Run("authorized event is published and captured under its derived subject", func(t *testing.T) {
 		before := streamMsgs()
 		eventType := "io.cne.integration.authz.v1"
+		wantSubject := "events.integration.authz.1"
 		resp, raw := post(structuredEvent("authz-ok-1", "/demo/run-1", eventType),
 			producerAuth(map[string]string{"Content-Type": "application/cloudevents+json"}))
 		if resp.StatusCode != http.StatusOK {
@@ -722,29 +798,31 @@ func TestEventsHandler_AuthzIntegration(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 		}
 
-		sub, err := pjs.PullSubscribe(eventType, "")
+		sub, err := pjs.PullSubscribe(wantSubject, "")
 		if err != nil {
-			t.Fatalf("PullSubscribe(%s): %v", eventType, err)
+			t.Fatalf("PullSubscribe(%s): %v", wantSubject, err)
 		}
 		fetched, err := sub.Fetch(1, nats.MaxWait(5*time.Second))
 		if err != nil {
-			t.Fatalf("Fetch(%s): %v", eventType, err)
+			t.Fatalf("Fetch(%s): %v", wantSubject, err)
 		}
 		if len(fetched) != 1 {
-			t.Fatalf("expected 1 fetched message on %s, got %d", eventType, len(fetched))
+			t.Fatalf("expected 1 fetched message on %s, got %d", wantSubject, len(fetched))
 		}
-		if fetched[0].Subject != eventType {
-			t.Errorf("fetched subject = %q, want %q", fetched[0].Subject, eventType)
+		if fetched[0].Subject != wantSubject {
+			t.Errorf("fetched subject = %q, want %q", fetched[0].Subject, wantSubject)
 		}
 		if !strings.Contains(string(fetched[0].Data), "authz-ok-1") {
 			t.Errorf("fetched payload missing event id, got: %s", fetched[0].Data)
 		}
 	})
 
-	t.Run("zero-config new type is captured with config untouched", func(t *testing.T) {
+	t.Run("zero-config new type routes with config untouched", func(t *testing.T) {
 		// No config or grant edit happens between this submission and the
-		// previous one — the type is simply new.
+		// previous one — the type is simply new, and derivation needs no
+		// per-type configuration.
 		newType := "io.cne.integration.brand-new-event.v1"
+		wantSubject := "events.integration.brand-new-event.1"
 		resp, raw := post(structuredEvent("authz-new-1", "/demo/run-1", newType),
 			producerAuth(map[string]string{"Content-Type": "application/cloudevents+json"}))
 		if resp.StatusCode != http.StatusOK {
@@ -754,9 +832,9 @@ func TestEventsHandler_AuthzIntegration(t *testing.T) {
 		deadline := time.Now().Add(5 * time.Second)
 		var captured bool
 		for !captured {
-			sub, err := pjs.PullSubscribe(newType, "")
+			sub, err := pjs.PullSubscribe(wantSubject, "")
 			if err != nil {
-				t.Fatalf("PullSubscribe(%s): %v", newType, err)
+				t.Fatalf("PullSubscribe(%s): %v", wantSubject, err)
 			}
 			fetched, err := sub.Fetch(1, nats.MaxWait(time.Second))
 			if err == nil && len(fetched) == 1 {
@@ -769,12 +847,67 @@ func TestEventsHandler_AuthzIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("authorized but unroutable type answers 422 without publishing", func(t *testing.T) {
+	t.Run("mapped external event publishes exactly once retaining its envelope", func(t *testing.T) {
 		before := streamMsgs()
 
-		// The vendor grant covers com.vendor.* but the only stream is
-		// io.cne.> — authorized, yet unroutable.
-		resp, raw := post(structuredEvent("authz-noroute-1", "/vendor/gateway-1", "com.vendor.sensor.reading.v1"),
+		// The vendor grant covers com.vendor.* and the routing stub maps
+		// this exact external type to its configured subject.
+		resp, raw := post(structuredEvent("authz-mapped-1", "/vendor/gateway-1", "com.vendor.sensor.reading.v1"),
+			producerAuth(map[string]string{"Content-Type": "application/cloudevents+json"}))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got HTTP %d, want 200 (body: %s)", resp.StatusCode, raw)
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for streamMsgs() < before+1 {
+			if time.Now().After(deadline) {
+				t.Fatalf("EVENTS stream did not grow past %d within 5s", before)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		// Exactly-once: the mapped publish adds exactly one message.
+		if msgs := streamMsgs(); msgs != before+1 {
+			t.Errorf("EVENTS Msgs = %d, want exactly %d (one publish)", msgs, before+1)
+		}
+
+		sub, err := pjs.PullSubscribe("vendor.sensor.reading.1", "")
+		if err != nil {
+			t.Fatalf("PullSubscribe(vendor.sensor.reading.1): %v", err)
+		}
+		fetched, err := sub.Fetch(1, nats.MaxWait(5*time.Second))
+		if err != nil {
+			t.Fatalf("Fetch(vendor.sensor.reading.1): %v", err)
+		}
+		if len(fetched) != 1 {
+			t.Fatalf("expected 1 fetched message, got %d", len(fetched))
+		}
+		// The published envelope is the CloudEvent JSON as-is: the original
+		// external type and source are retained.
+		var envelope struct {
+			Type   string `json:"type"`
+			Source string `json:"source"`
+			ID     string `json:"id"`
+		}
+		if err := json.Unmarshal(fetched[0].Data, &envelope); err != nil {
+			t.Fatalf("fetched payload is not CloudEvent JSON: %v", err)
+		}
+		if envelope.Type != "com.vendor.sensor.reading.v1" {
+			t.Errorf("envelope type = %q, want the original external type", envelope.Type)
+		}
+		if envelope.Source != "/vendor/gateway-1" {
+			t.Errorf("envelope source = %q, want the original source", envelope.Source)
+		}
+		if envelope.ID != "authz-mapped-1" {
+			t.Errorf("envelope id = %q, want authz-mapped-1", envelope.ID)
+		}
+	})
+
+	t.Run("authorized but unmapped external type answers 422 without publishing", func(t *testing.T) {
+		before := streamMsgs()
+
+		// The vendor grant covers com.vendor.*, but this sibling type has
+		// no mapping — authorized, yet unroutable.
+		resp, raw := post(structuredEvent("authz-noroute-1", "/vendor/gateway-1", "com.vendor.sensor.writing.v1"),
 			producerAuth(map[string]string{"Content-Type": "application/cloudevents+json"}))
 		if resp.StatusCode != http.StatusUnprocessableEntity {
 			t.Fatalf("got HTTP %d, want 422 (body: %s)", resp.StatusCode, raw)

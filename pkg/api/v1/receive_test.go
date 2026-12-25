@@ -34,16 +34,24 @@ func newTestEngine() (*gin.Engine, *bytes.Buffer) {
 	return r, &logBuf
 }
 
+// capturedPublish is one event handed to the publish path together with the
+// caller-resolved subject (issue #41: resolution happens in the handler, the
+// publish path receives the subject).
+type capturedPublish struct {
+	event   cloudevents.Event
+	subject string
+}
+
 // captureEvents swaps the processEvent seam for a recording stub that
-// succeeds, and returns the recorder of events handed to the publish path.
-// Tests exercise the handler without a live NATS connection.
-func captureEvents(t *testing.T) *[]cloudevents.Event {
+// succeeds, and returns the recorder of (event, subject) pairs handed to the
+// publish path. Tests exercise the handler without a live NATS connection.
+func captureEvents(t *testing.T) *[]capturedPublish {
 	t.Helper()
 
 	old := processEvent
-	got := new([]cloudevents.Event)
-	processEvent = func(e cloudevents.Event) error {
-		*got = append(*got, e)
+	got := new([]capturedPublish)
+	processEvent = func(e cloudevents.Event, subject string) error {
+		*got = append(*got, capturedPublish{event: e, subject: subject})
 		return nil
 	}
 	t.Cleanup(func() { processEvent = old })
@@ -56,8 +64,23 @@ func failProcessEvent(t *testing.T, err error) {
 	t.Helper()
 
 	old := processEvent
-	processEvent = func(cloudevents.Event) error { return err }
+	processEvent = func(cloudevents.Event, string) error { return err }
 	t.Cleanup(func() { processEvent = old })
+}
+
+// stubRouting snapshots config.Conf.Routing and installs the given
+// first-party namespaces and explicit mappings (mirroring stubStreams). Unit
+// tests load no config file, so without a stub the routing config is empty
+// and every type answers 422 no_route.
+func stubRouting(t *testing.T, namespaces []string, mappings ...config.RouteMapping) {
+	t.Helper()
+
+	saved := config.Conf.Routing
+	config.Conf.Routing = config.Routing{
+		FirstParty: config.FirstParty{Namespaces: namespaces},
+		Mappings:   mappings,
+	}
+	t.Cleanup(func() { config.Conf.Routing = saved })
 }
 
 // disableAuthorization snapshots config.Conf.Authorization.Enabled and turns
@@ -104,7 +127,8 @@ func assertError(t *testing.T, w *httptest.ResponseRecorder, status int, code st
 }
 
 // assertSuccess verifies the 200 success contract:
-// {"data":{"id":"<event-id>","subject":"<event-type>"}}.
+// {"data":{"id":"<event-id>","subject":"<resolved-subject>"}} — the subject
+// is the canonical route resolved for the event (derived or mapped).
 func assertSuccess(t *testing.T, w *httptest.ResponseRecorder, wantID, wantSubject string) {
 	t.Helper()
 
@@ -125,7 +149,7 @@ func assertSuccess(t *testing.T, w *httptest.ResponseRecorder, wantID, wantSubje
 		t.Errorf("data.id = %q, want %q", resp.Data.ID, wantID)
 	}
 	if resp.Data.Subject != wantSubject {
-		t.Errorf("data.subject = %q, want %q (subject must equal the event type)", resp.Data.Subject, wantSubject)
+		t.Errorf("data.subject = %q, want %q (must be the resolved canonical subject)", resp.Data.Subject, wantSubject)
 	}
 }
 
@@ -166,7 +190,9 @@ func TestTypeValidation_Valid(t *testing.T) {
 }
 
 // TestTypeValidation_Invalid pins the rejected side: too few tokens, zero
-// major, non-numeric or uppercase version tokens, empty type.
+// major, non-numeric or uppercase version tokens, empty type, and — per
+// issue #41 — tokens that are not legal NATS publish tokens (whitespace,
+// wildcards, non-ASCII).
 func TestTypeValidation_Invalid(t *testing.T) {
 	disableAuthorization(t)
 
@@ -179,6 +205,12 @@ func TestTypeValidation_Invalid(t *testing.T) {
 		"io.cne.k8s.event.X1",  // non-numeric
 		"io.cne.k8s.event.V1",  // uppercase version token
 		"",                     // empty
+		// Issue #41: the type is the routing input — a token that cannot
+		// appear in any subject is a contract violation.
+		"io.cne.k8s.deployment state.v1", // whitespace token
+		"io.cne.k8s.*.v1",                // wildcard token
+		"io.cne.k8s.>.v1",                // trailing-wildcard token
+		"io.cne.kün.st.v1",               // non-ASCII token
 	} {
 		if err := validateType(tc); err == nil {
 			t.Errorf("validateType(%q) = nil, want error", tc)
@@ -203,6 +235,33 @@ func TestEventsHandler_InvalidType(t *testing.T) {
 	}
 }
 
+// TestEventsHandler_InvalidTypeTokens verifies that a structurally valid type
+// carrying an illegal NATS publish token is rejected at the HTTP layer with
+// 400 invalid_type and never reaches the publish path (issue #41: the token
+// legality check runs before routing).
+func TestEventsHandler_InvalidTypeTokens(t *testing.T) {
+	disableAuthorization(t)
+	stubRouting(t, []string{"io.cne"})
+
+	r, _ := newTestEngine()
+	got := captureEvents(t)
+
+	for _, tc := range []string{
+		"io.cne.k8s.deployment state.v1",
+		"io.cne.k8s.*.v1",
+		"io.cne.k8s.>.v1",
+		"io.cne.kün.st.v1",
+	} {
+		body := `{"specversion":"1.0","id":"abc-123","source":"/test","type":"` + tc + `","data":{"foo":"bar"}}`
+		w := postEvent(r, []byte(body), map[string]string{"Content-Type": "application/cloudevents+json"})
+
+		assertError(t, w, http.StatusBadRequest, codeInvalidType)
+	}
+	if len(*got) != 0 {
+		t.Errorf("illegal-token type must not reach the publish path, got %d events", len(*got))
+	}
+}
+
 // --- Happy paths (spec §7 worked examples) ----------------------------------------
 
 // TestStructuredMode_JSON is worked example 7.1: structured mode with a JSON
@@ -210,6 +269,7 @@ func TestEventsHandler_InvalidType(t *testing.T) {
 // envelope carried through to the publish path.
 func TestStructuredMode_JSON(t *testing.T) {
 	disableAuthorization(t)
+	stubRouting(t, []string{"io.cne"})
 
 	r, _ := newTestEngine()
 	got := captureEvents(t)
@@ -218,14 +278,17 @@ func TestStructuredMode_JSON(t *testing.T) {
 
 	w := postEvent(r, []byte(body), map[string]string{"Content-Type": "application/cloudevents+json"})
 
-	assertSuccess(t, w, "550e8400-e29b-41d4-a716-446655440000", "io.cne.k8s.deployment-state.v1")
+	assertSuccess(t, w, "550e8400-e29b-41d4-a716-446655440000", "events.k8s.deployment-state.1")
 
 	if len(*got) != 1 {
 		t.Fatalf("expected 1 event handed to the publish path, got %d", len(*got))
 	}
-	e := (*got)[0]
+	e := (*got)[0].event
 	if e.Type() != "io.cne.k8s.deployment-state.v1" || e.ID() != "550e8400-e29b-41d4-a716-446655440000" {
 		t.Errorf("published event mismatch: type=%q id=%q", e.Type(), e.ID())
+	}
+	if (*got)[0].subject != "events.k8s.deployment-state.1" {
+		t.Errorf("published subject = %q, want the derived subject", (*got)[0].subject)
 	}
 	if e.Subject() != "prod/api-server" {
 		t.Errorf("optional subject attribute not passed through: %q", e.Subject())
@@ -239,6 +302,7 @@ func TestStructuredMode_JSON(t *testing.T) {
 // a JSON payload -> 200, attributes and payload passed through.
 func TestBinaryMode_JSON(t *testing.T) {
 	disableAuthorization(t)
+	stubRouting(t, []string{"io.cne"})
 
 	r, _ := newTestEngine()
 	got := captureEvents(t)
@@ -256,12 +320,12 @@ func TestBinaryMode_JSON(t *testing.T) {
 
 	w := postEvent(r, []byte(body), headers)
 
-	assertSuccess(t, w, "67c9dd29-6d7e-45a0-982f-3b2e6f6a7b8c", "io.cne.testing.result.v1")
+	assertSuccess(t, w, "67c9dd29-6d7e-45a0-982f-3b2e6f6a7b8c", "events.testing.result.1")
 
 	if len(*got) != 1 {
 		t.Fatalf("expected 1 event handed to the publish path, got %d", len(*got))
 	}
-	e := (*got)[0]
+	e := (*got)[0].event
 	if e.Source() != "https://ci.example.internal/pipeline/run-43" {
 		t.Errorf("source = %q, want the Ce-Source value", e.Source())
 	}
@@ -281,6 +345,7 @@ func TestBinaryMode_JSON(t *testing.T) {
 // is the datacontenttype carrier.
 func TestBinaryMode_ContentTypeCarriesDataContentType(t *testing.T) {
 	disableAuthorization(t)
+	stubRouting(t, []string{"io.cne"})
 
 	r, _ := newTestEngine()
 	got := captureEvents(t)
@@ -296,12 +361,12 @@ func TestBinaryMode_ContentTypeCarriesDataContentType(t *testing.T) {
 
 	w := postEvent(r, []byte(body), headers)
 
-	assertSuccess(t, w, "54eafca4-0e2d-4c51-8478-caf4a4ea691f", "io.cne.demo.event.v1")
+	assertSuccess(t, w, "54eafca4-0e2d-4c51-8478-caf4a4ea691f", "events.demo.event.1")
 
 	if len(*got) != 1 {
 		t.Fatalf("expected 1 event handed to the publish path, got %d", len(*got))
 	}
-	e := (*got)[0]
+	e := (*got)[0].event
 	if e.DataContentType() != "application/json" {
 		t.Errorf("datacontenttype = %q, want application/json from Content-Type", e.DataContentType())
 	}
@@ -312,8 +377,10 @@ func TestBinaryMode_ContentTypeCarriesDataContentType(t *testing.T) {
 
 // TestBinaryMode_Binary is worked example 7.4: binary mode with an
 // application/octet-stream payload -> 200, raw bytes passed through unchanged.
+// The external vendor type routes to its explicitly mapped subject.
 func TestBinaryMode_Binary(t *testing.T) {
 	disableAuthorization(t)
+	stubRouting(t, nil, config.RouteMapping{Type: "com.vendor.sensor.reading.v1", Subject: "vendor.sensor.reading.1"})
 
 	r, _ := newTestEngine()
 	got := captureEvents(t)
@@ -330,12 +397,15 @@ func TestBinaryMode_Binary(t *testing.T) {
 
 	w := postEvent(r, payload, headers)
 
-	assertSuccess(t, w, "f0e1d2c3-b4a5-6789-0abc-def123456789", "com.vendor.sensor.reading.v1")
+	assertSuccess(t, w, "f0e1d2c3-b4a5-6789-0abc-def123456789", "vendor.sensor.reading.1")
 
 	if len(*got) != 1 {
 		t.Fatalf("expected 1 event handed to the publish path, got %d", len(*got))
 	}
-	e := (*got)[0]
+	e := (*got)[0].event
+	if (*got)[0].subject != "vendor.sensor.reading.1" {
+		t.Errorf("published subject = %q, want the mapped subject", (*got)[0].subject)
+	}
 	if !bytes.Equal(e.DataEncoded, payload) {
 		t.Errorf("binary payload altered: got %x, want %x", e.DataEncoded, payload)
 	}
@@ -348,6 +418,7 @@ func TestBinaryMode_Binary(t *testing.T) {
 // field is a valid no-payload event -> 200.
 func TestNoPayload(t *testing.T) {
 	disableAuthorization(t)
+	stubRouting(t, []string{"io.cne"})
 
 	r, _ := newTestEngine()
 	got := captureEvents(t)
@@ -356,13 +427,13 @@ func TestNoPayload(t *testing.T) {
 
 	w := postEvent(r, []byte(body), map[string]string{"Content-Type": "application/cloudevents+json"})
 
-	assertSuccess(t, w, "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "io.cne.notify.created.v1")
+	assertSuccess(t, w, "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "events.notify.created.1")
 
 	if len(*got) != 1 {
 		t.Fatalf("expected 1 event handed to the publish path, got %d", len(*got))
 	}
-	if len((*got)[0].DataEncoded) != 0 {
-		t.Errorf("no-payload event must carry no data, got %s", (*got)[0].DataEncoded)
+	if len((*got)[0].event.DataEncoded) != 0 {
+		t.Errorf("no-payload event must carry no data, got %s", (*got)[0].event.DataEncoded)
 	}
 }
 
@@ -516,6 +587,7 @@ func TestUnreadableBody(t *testing.T) {
 // nats_publish_failed in the structured error format.
 func TestNatsPublishFailed(t *testing.T) {
 	disableAuthorization(t)
+	stubRouting(t, []string{"io.cne"})
 
 	r, _ := newTestEngine()
 	failProcessEvent(t, fmt.Errorf("%w: stream not found", tknats.ErrNatsPublish))
@@ -530,6 +602,7 @@ func TestNatsPublishFailed(t *testing.T) {
 // 500 nats_publish_failed rather than a false success.
 func TestNatsPublishFailedRealPath(t *testing.T) {
 	disableAuthorization(t)
+	stubRouting(t, []string{"io.cne"})
 
 	r, _ := newTestEngine()
 
@@ -542,6 +615,7 @@ func TestNatsPublishFailedRealPath(t *testing.T) {
 // internal_error in the structured error format.
 func TestInternalError(t *testing.T) {
 	disableAuthorization(t)
+	stubRouting(t, []string{"io.cne"})
 
 	r, _ := newTestEngine()
 	failProcessEvent(t, errors.New("encode boom"))
@@ -559,6 +633,7 @@ func TestInternalError(t *testing.T) {
 // not trigger any outbound request.
 func TestDataschemaNotFetched(t *testing.T) {
 	disableAuthorization(t)
+	stubRouting(t, []string{"io.cne"})
 
 	var hits int32
 	schemaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -575,7 +650,7 @@ func TestDataschemaNotFetched(t *testing.T) {
 
 	w := postEvent(r, []byte(body), map[string]string{"Content-Type": "application/cloudevents+json"})
 
-	assertSuccess(t, w, "x", "io.cne.a.b.c.v1")
+	assertSuccess(t, w, "x", "events.a.b.c.1")
 
 	if n := atomic.LoadInt32(&hits); n != 0 {
 		t.Fatalf("proxy made %d outbound request(s) to the dataschema URL — anti-SSRF boundary violated", n)
@@ -583,7 +658,122 @@ func TestDataschemaNotFetched(t *testing.T) {
 	if len(*got) != 1 {
 		t.Fatalf("expected 1 event handed to the publish path, got %d", len(*got))
 	}
-	if ds := (*got)[0].DataSchema(); ds != dataschema {
+	if ds := (*got)[0].event.DataSchema(); ds != dataschema {
 		t.Errorf("dataschema = %q, want it passed through unchanged (%q)", ds, dataschema)
+	}
+}
+
+// --- Routing outcomes (issue #41) ----------------------------------------------------
+
+// TestEventsHandler_FirstPartyDerivedSubject verifies the derivation
+// contract at the handler: a first-party type answers 200 with its derived
+// canonical subject, and the event reaches the publish path with exactly
+// that subject.
+func TestEventsHandler_FirstPartyDerivedSubject(t *testing.T) {
+	disableAuthorization(t)
+	stubRouting(t, []string{"io.cne"})
+
+	r, _ := newTestEngine()
+	got := captureEvents(t)
+
+	body := `{"specversion":"1.0","id":"route-1","source":"/test","type":"io.cne.k8s.deployment-state.v1"}`
+	w := postEvent(r, []byte(body), map[string]string{"Content-Type": "application/cloudevents+json"})
+
+	assertSuccess(t, w, "route-1", "events.k8s.deployment-state.1")
+	if len(*got) != 1 {
+		t.Fatalf("expected 1 publish, got %d", len(*got))
+	}
+	if (*got)[0].subject != "events.k8s.deployment-state.1" {
+		t.Errorf("published subject = %q, want the derived subject", (*got)[0].subject)
+	}
+}
+
+// TestEventsHandler_UnroutableExternal verifies the explicit unroutable
+// outcome: a valid, authorized (here: authz-off) external type with no
+// mapping answers 422 no_route and NOTHING is published — never a silent
+// drop, never a 500.
+func TestEventsHandler_UnroutableExternal(t *testing.T) {
+	disableAuthorization(t)
+	stubRouting(t, []string{"io.cne"}) // no mapping for the vendor type
+
+	r, _ := newTestEngine()
+	got := captureEvents(t)
+
+	body := `{"specversion":"1.0","id":"route-2","source":"/test","type":"com.vendor.sensor.reading.v1"}`
+	w := postEvent(r, []byte(body), map[string]string{"Content-Type": "application/cloudevents+json"})
+
+	assertError(t, w, http.StatusUnprocessableEntity, codeNoRoute)
+	if len(*got) != 0 {
+		t.Errorf("unroutable event must not reach the publish path, got %d events", len(*got))
+	}
+}
+
+// TestEventsHandler_MappedExternal verifies the explicit-mapping class at
+// the handler: an external type with a mapping answers 200 with the
+// configured subject, published exactly once with that subject and the
+// original envelope retained.
+func TestEventsHandler_MappedExternal(t *testing.T) {
+	disableAuthorization(t)
+	stubRouting(t, nil, config.RouteMapping{Type: "com.vendor.sensor.reading.v1", Subject: "vendor.sensor.reading.1"})
+
+	r, _ := newTestEngine()
+	got := captureEvents(t)
+
+	body := `{"specversion":"1.0","id":"route-3","source":"/vendor/sensor-gateway","type":"com.vendor.sensor.reading.v1"}`
+	w := postEvent(r, []byte(body), map[string]string{"Content-Type": "application/cloudevents+json"})
+
+	assertSuccess(t, w, "route-3", "vendor.sensor.reading.1")
+	if len(*got) != 1 {
+		t.Fatalf("expected exactly 1 publish, got %d", len(*got))
+	}
+	if (*got)[0].subject != "vendor.sensor.reading.1" {
+		t.Errorf("published subject = %q, want the mapped subject", (*got)[0].subject)
+	}
+	if (*got)[0].event.Type() != "com.vendor.sensor.reading.v1" {
+		t.Errorf("published envelope type = %q, want the original external type", (*got)[0].event.Type())
+	}
+}
+
+// TestEventsHandler_DerivationFailure verifies that a first-party type the
+// derivation cannot resolve (fewer than two tokens between namespace and
+// version) answers 422 no_route — never a mangled subject.
+func TestEventsHandler_DerivationFailure(t *testing.T) {
+	disableAuthorization(t)
+	stubRouting(t, []string{"io.cne"})
+
+	r, _ := newTestEngine()
+	got := captureEvents(t)
+
+	body := `{"specversion":"1.0","id":"route-4","source":"/test","type":"io.cne.created.v1"}`
+	w := postEvent(r, []byte(body), map[string]string{"Content-Type": "application/cloudevents+json"})
+
+	assertError(t, w, http.StatusUnprocessableEntity, codeNoRoute)
+	if len(*got) != 0 {
+		t.Errorf("underivable first-party type must not reach the publish path, got %d events", len(*got))
+	}
+}
+
+// TestEventsHandler_UncoveredSubject verifies the coverage gate on the
+// RESOLVED subject: a valid first-party type whose derived subject no
+// configured stream covers answers 422 no_route with zero publishes.
+func TestEventsHandler_UncoveredSubject(t *testing.T) {
+	disableAuthorization(t)
+	stubRouting(t, []string{"io.cne"})
+
+	savedStreams := config.Conf.Nats.StreamsConfig
+	config.Conf.Nats.StreamsConfig = []config.StreamConfig{
+		{Name: "OTHER", Subjects: []string{"elsewhere.>"}},
+	}
+	t.Cleanup(func() { config.Conf.Nats.StreamsConfig = savedStreams })
+
+	r, _ := newTestEngine()
+	got := captureEvents(t)
+
+	body := `{"specversion":"1.0","id":"route-5","source":"/test","type":"io.cne.k8s.deployment-state.v1"}`
+	w := postEvent(r, []byte(body), map[string]string{"Content-Type": "application/cloudevents+json"})
+
+	assertError(t, w, http.StatusUnprocessableEntity, codeNoRoute)
+	if len(*got) != 0 {
+		t.Errorf("uncovered subject must not reach the publish path, got %d events", len(*got))
 	}
 }

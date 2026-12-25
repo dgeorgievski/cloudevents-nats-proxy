@@ -33,6 +33,11 @@ The dev overlay enables producer identity enforcement
 publish any `/demo/*`, `/apis/namespaces/*`, or `https://ci.example.internal/pipeline/*`
 source under any `io.cne.*` type.
 
+The overlay's demo producer additionally holds one mapped external type
+(`com.vendor.sensor.reading.v1`): events of that type publish exactly once to
+their configured subject `vendor.sensor.reading.1`, retaining their original
+envelope.
+
 It also applies `base/auth-delegator.yaml`: a **cluster-scoped**
 `ClusterRoleBinding` binding the proxy's ServiceAccount to the built-in
 `system:auth-delegator` cluster role (the TokenReview verb), so applying the

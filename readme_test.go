@@ -304,10 +304,11 @@ func subjectMatches(subject, name string) bool {
 }
 
 // TestReadmeQuickStartAgrees guards the quick-start contract: the
-// quick-start config's stream must cover the event type used in the README's
-// curl sample, so following the README verbatim actually publishes an event.
-// Routing needs no configuration (subject = event type), so the quick-start
-// config must not carry the removed routing key.
+// quick-start config's stream must cover the DERIVED canonical subject of
+// the event type used in the README's first curl sample, so following the
+// README verbatim actually publishes an event. Issue #41: routing is
+// configured — the quick-start config must carry the first-party namespace
+// and must not carry legacy routing keys.
 func TestReadmeQuickStartAgrees(t *testing.T) {
 	readme := readRepoFile(t, "README.md")
 
@@ -326,44 +327,63 @@ func TestReadmeQuickStartAgrees(t *testing.T) {
 		t.Fatalf("quick-start config is not valid YAML: %v", err)
 	}
 
-	// The event type used by the curl samples.
+	// The event type used by the first curl sample. The guard pins the
+	// derived-subject contract by hardcoding the expected subject — it does
+	// not reimplement the router.
 	types := eventTypeRe.FindAllStringSubmatch(readme, -1)
 	if len(types) == 0 {
 		t.Fatal("no event type found in README curl samples")
 	}
 	eventType := types[0][1]
+	if eventType != "io.cne.k8s.deployment-state.v1" {
+		t.Fatalf("first curl sample type = %q, want io.cne.k8s.deployment-state.v1 — the quick-start expectation is pinned to that type's derived subject", eventType)
+	}
+	wantSubject := "events.k8s.deployment-state.1"
 
 	nats, _ := cfg["nats"].(map[string]any)
 
-	// Routing is deterministic: the routing config key no longer exists.
-	if _, ok := cfg["routing"]; ok {
-		t.Error("quick-start config must not contain the removed 'routing' key")
+	// Issue #41: the quick-start config must carry routing.firstParty.namespaces
+	// and must not carry the legacy routing keys.
+	routingSec, ok := cfg["routing"].(map[string]any)
+	if !ok {
+		t.Fatal("quick-start config must carry a routing section")
+	}
+	for _, legacy := range []string{"filters", "cel", "target"} {
+		if _, ok := routingSec[legacy]; ok {
+			t.Errorf("quick-start config must not contain the removed routing.%s key", legacy)
+		}
+	}
+	fp, _ := routingSec["firstParty"].(map[string]any)
+	namespaces, _ := fp["namespaces"].([]any)
+	if len(namespaces) == 0 {
+		t.Error("quick-start config must declare at least one routing.firstParty.namespaces entry")
 	}
 
-	// A provisioned stream whose subjects cover the event type: the event is
-	// published under its type itself, so the wildcard must match.
+	// A provisioned stream whose subjects cover the derived subject of the
+	// sample event type: the event is published under its canonical subject,
+	// so the wildcard must match.
 	covered := false
 	if streams, ok := nats["streamsConfig"].([]any); ok {
 		for _, s := range streams {
 			sm, _ := s.(map[string]any)
 			subjects, _ := sm["subjects"].([]any)
 			for _, sub := range subjects {
-				if str, ok := sub.(string); ok && subjectMatches(str, eventType) {
+				if str, ok := sub.(string); ok && subjectMatches(str, wantSubject) {
 					covered = true
 				}
 			}
 		}
 	}
 	if !covered {
-		t.Errorf("quick-start config has no stream subject covering sample event type %q", eventType)
+		t.Errorf("quick-start config has no stream subject covering the derived subject %q of sample event type %q", wantSubject, eventType)
 	}
 }
 
-// TestReadmeCneContract pins the CNE contract documentation issue #39
-// requires in the README: the type grammar, the worked examples' event
+// TestReadmeCneContract pins the CNE contract documentation issues #39 and
+// #41 require in the README: the type grammar, the worked examples' event
 // types, the full error-code table, the required-attribute documentation,
-// the binary-mode attribute headers, and the absence of the legacy Tekton /
-// CEL / routing.filters framing.
+// the binary-mode attribute headers, the deterministic-routing documentation,
+// and the absence of the legacy Tekton / CEL / routing.filters framing.
 func TestReadmeCneContract(t *testing.T) {
 	readme := readRepoFile(t, "README.md")
 
@@ -393,6 +413,11 @@ func TestReadmeCneContract(t *testing.T) {
 		// Binary-mode attribute headers.
 		"Ce-Specversion",
 		"Ce-Type",
+		// Issue #41: deterministic routing documentation.
+		"events.<domain>.<event>.<major>",
+		"Route selection",
+		"routing.firstParty.namespaces",
+		"routing.mappings",
 	} {
 		if !strings.Contains(readme, want) {
 			t.Errorf("README.md missing %q", want)
